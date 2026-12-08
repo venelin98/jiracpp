@@ -53,6 +53,18 @@ struct Link
 	std::string summary;	// summary of the linked issue
 };
 
+// one comment on a ticket.  body is what Jira stores, in whatever form that
+// instance keeps it: plain text with wiki markup on a Server, and on a current
+// Cloud the /rest/api/2 endpoint still hands it over as text while its own editor
+// keeps something richer.  Read it; do not write it back through comment().
+struct Comment
+{
+	std::string id;
+	std::string author_id, author_name, author_display;	// as the assignee fields
+	std::string created, updated;
+	std::string body;
+};
+
 // What we ask an instance to send back, and how much of it at a time.  Part of
 // jiracpp_utils, not of the API: they are the shape of a request, not something
 // a caller tunes.  They are the one piece of that namespace above the classes,
@@ -66,7 +78,8 @@ namespace jiracpp_utils
 
 	// the whole ticket, for fetch(): everything an Issue carries beyond what a
 	// search already sends.  A doc node comes back for description on a current
-	// Cloud, so read it as a string only when it is one.
+	// Cloud, so read it as a string only when it is one.  comment is the inline
+	// block, not the whole discussion -- see Issue::comments.
 	inline constexpr const char* ISSUE_FIELDS
 		= "summary,status,project,assignee,issuetype,issuelinks,attachment,created,updated,description,comment";
 
@@ -124,6 +137,20 @@ public:
 	std::string description;
 	std::vector<Attachment> attachments;
 	std::vector<Link> links;	// the issuelinks as Jira reports them
+	std::vector<Comment> comments;	// what the answer carried, oldest first
+
+	// Comments come with the ticket as one block, and an instance answers that
+	// block with the first page of the discussion (50 today): comments_total is
+	// what the ticket says it has, -1 when the answer did not say -- no comment
+	// block at all (a search hit, or fields=comment left out), or a block with no
+	// total in it.  So comments.size() can be below comments_total, which
+	// comments_truncated() is the test for; the paginated /issue/<key>/comment
+	// endpoint is not wrapped (see TODO.md).
+	long comments_total = -1;
+	bool comments_truncated() const
+	{
+		return comments_total >= 0 && (long)comments.size() < comments_total;
+	}
 
 	// assign the issue to the user with the given account id
 	void assign(std::string_view user_id);
@@ -146,7 +173,9 @@ public:
 	// updated with what came back, so raw does not go stale behind your back.
 	void set_field(std::string field, const json& value);
 
-	// add a comment; returns the id Jira gave it ("" if it did not say)
+	// add a comment; returns the id Jira gave it ("" if it did not say).  It does
+	// not touch `comments`: that list is what the fetch read, and inventing the
+	// author and the timestamp of a comment we just made is not the same thing.
 	std::string comment(std::string text);
 };
 
@@ -426,6 +455,39 @@ inline Issue::Issue(Jira& from, const json& j) : IssueRef(from, j)
 						link[side].value("key", ""),
 						link[side].value("fields", json::object()).value("summary", "")});
 		}
+
+	// the inline comment block.  An answer with no such block -- a search hit, or
+	// a fields list without comment -- leaves comments empty and comments_total
+	// at -1, which is "we were not told", not "this ticket is quiet".
+	if(f.contains("comment") && f["comment"].is_object())
+	{
+		const json& block = f["comment"];
+		if(block.contains("total") && block["total"].is_number_integer())
+			comments_total = block["total"].get<long>();
+		if(block.contains("comments") && block["comments"].is_array())
+			for(const json& one : block["comments"])
+			{
+				if(!one.is_object())
+					continue;
+				Comment c;
+				c.id = one.value("id", "");
+				c.created = one.value("created", "");
+				c.updated = one.value("updated", "");
+				if(one.contains("body") && one["body"].is_string())
+					c.body = one["body"].get<std::string>();
+				// Cloud names the writer by accountId, a Server by login name, and
+				// displayName is the one thing both have -- the same spread the
+				// assignee fields cover above.
+				json who = one.contains("author") ? one["author"] : json();
+				if(who.is_object())
+				{
+					c.author_id = who.value("accountId", "");
+					c.author_name = who.value("name", "");
+					c.author_display = who.value("displayName", c.author_name);
+				}
+				comments.push_back(c);
+			}
+	}
 }
 
 // a value *inside* a JQL query: Jira's rule -- wrap it in " and double any "

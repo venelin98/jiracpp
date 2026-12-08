@@ -46,9 +46,21 @@ cout << format("{}  {}  {}  {}\n", issue.key, issue.title, issue.status,
 | `Issue` | `key title type status project created updated assignee_id assignee_name assignee_display description` |
 | `issue.attachments` | `Attachment`: `id name content size` |
 | `issue.links` | `Link`: `type inward outward key summary` |
-| `issue.raw` | the JSON as it came: comments, and everything else not modelled |
+| `issue.comments` | `Comment`: `id author_id author_name author_display created updated body` |
+| `issue.comments_total`, `issue.comments_truncated()` | how many the ticket says it has (−1 = it did not say), and whether what we hold is all of it |
+| `issue.raw` | the JSON as it came: the fields above are read out of it, and anything the wrapper does not model is still in there |
 
-### Write
+### Read the comments
+
+```cpp
+for(auto& c : issue.comments)
+    cout << format("{}  {}: {}\n", c.created, c.author_display, c.body);
+
+if(issue.comments_total >= 0 && issue.comments_truncated())
+    cout << format("... and {} more\n", issue.comments_total - (long)issue.comments.size());
+```
+
+### Write a comment
 
 ```cpp
 issue.comment("logs are in the attachment, closing this out");   // -> the id of the new comment
@@ -63,7 +75,7 @@ issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }
 issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
-### Search
+### Search for issues
 
 ```cpp
 auto found = jira.search(format("project = DEMO AND assignee = {} ORDER BY updated DESC",
@@ -76,7 +88,7 @@ for(auto& hit : found.issues)
     cout << format("{}  {}  {}\n", hit.key, hit.status, hit.title);
 ```
 
-### The files of an issue
+### Download attachments
 
 ```cpp
 for(auto& a : issue.attachments)
