@@ -13,7 +13,10 @@ Connect to jira, fetch and edit issues, perform searches.  One header.
 
     g++ -std=c++17 myprog.cpp -lssl -lcrypto
 
-## Connect
+
+## Examples
+
+### Connect
 
 ```cpp
 Jira jira("https://company.atlassian.net");
@@ -23,19 +26,19 @@ jira.email = getenv("JIRA_EMAIL");          // Cloud: e-mail + API token
 if(!jira.probe())
     return 1;
 
-cout << "Logged in as: " << jira.me_display << "\n";
+cout << format("Logged in as: {}\n", jira.me_display);
 ```
 
 `probe()` tries email basic, user basic, bearer, then `api-token` basic; the first
 2xx wins, and is kept in `mode`.
 
-## Fetch an issue
+### Fetch an issue
 
 ```cpp
 Issue issue = jira.fetch("DEMO-4271");
 
-cout << issue.key << "  " << issue.title << "  " << issue.status << "  "
-     << (issue.assignee_display.empty() ? "nobody" : issue.assignee_display) << "\n";
+cout << format("{}  {}  {}  {}\n", issue.key, issue.title, issue.status,
+    issue.assignee_display.empty() ? "nobody" : issue.assignee_display);
 ```
 
 | | |
@@ -45,7 +48,7 @@ cout << issue.key << "  " << issue.title << "  " << issue.status << "  "
 | `issue.links` | `Link`: `type inward outward key summary` |
 | `issue.raw` | the JSON as it came: comments, and everything else not modelled |
 
-## Write
+### Write
 
 ```cpp
 issue.comment("logs are in the attachment, closing this out");   // -> the id of the new comment
@@ -60,27 +63,27 @@ issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }
 issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
-## Search
+### Search
 
 ```cpp
-auto found = jira.search("project = DEMO AND assignee = " + jql_quote(jira.me_display)
-    + " ORDER BY updated DESC", 200);          // 200 = limit, 0 = as far as paging goes
+auto found = jira.search(format("project = DEMO AND assignee = {} ORDER BY updated DESC",
+    jql_quote(jira.me_display)), 200);              // 200 = limit, 0 = as far as paging goes
 
-cout << "Found issues: " << found.issues.size() << " of " << found.total << "\n";
+cout << format("Found issues: {} of {}\n", found.issues.size(), found.total);
 
 // Print results
 for(auto& hit : found.issues)
-    cout << hit.key << "  " << hit.status << "  " << hit.title << "\n";
+    cout << format("{}  {}  {}\n", hit.key, hit.status, hit.title);
 ```
 
-## The files of an issue
+### The files of an issue
 
 ```cpp
 for(auto& a : issue.attachments)
 {
     auto d = jira.download_attachment(a, (dir / a.name).string());
     if(!d.done)
-        cerr << a.name << ": " << (d.error.empty() ? "failed" : d.error) << "\n";
+        cerr << format("{}: {}\n", a.name, d.error.empty() ? "failed" : d.error);
 }
 ```
 
@@ -95,7 +98,7 @@ for(auto& a : issue.attachments)
 ```cpp
 json idj = issue.raw["id"];
 string id = idj.is_string() ? idj.get<string>() : idj.dump();
-jira.download("/plugins/servlet/attachments-export?key=" + issue.key + "&id=" + id,
+jira.download(format("/plugins/servlet/attachments-export?key={}&id={}", issue.key, id),
     (dir / (issue.key + "_attachments.zip")).string());
 ```
 
@@ -105,12 +108,6 @@ jira.download("/plugins/servlet/attachments-export?key=" + issue.key + "&id=" + 
 `runtime_error` naming the verb, the key and the status.  `download` never throws
 about the server.  `err_text(Reply)` turns a Jira error body into one line when you
 use `get` / `post` / `put` directly.
-
-## Tests
-
-```
-./test/run_tests.sh          # 6 files, 242 checks: a fake Jira on localhost
-```
 
 ## License
 
