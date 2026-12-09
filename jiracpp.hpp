@@ -1,26 +1,22 @@
+// jiracpp.hpp -- a Jira REST wrapper in one header (httplib + nlohmann/json, -lssl -lcrypto)
+//
+// SPDX-FileCopyrightText: 2026 Venelin Dechkov
+//
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Venelin Dechkov -- distributed under the MIT license, the
-// text of which is in the LICENSE file that ships with this header.
-
-// jiracpp.hpp -- wrapper over the Jira REST API
-// Dependencies: (httplib + nlohmann::json).
-// One header: nothing to build, nothing to link beyond -lssl -lcrypto.
 
 #pragma once
 
-// OpenSSL is not optional here.  Every Jira worth talking to is https, and
-// httplib compiles https away unless this is set before its include: defined at
-// the source, so a program cannot end up with a wrapper that only speaks plain
-// http.  The one rule it puts on the includer: include this header before
-// <httplib.h>, or define the macro yourself if you include httplib first.
+// https is not optional: set before the httplib include, so include this header first
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
 #define CPPHTTPLIB_OPENSSL_SUPPORT 1
 #endif
 
-#include <httplib.h>
-#include <nlohmann/json.hpp>
+#include "httplib.h"
+#include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
@@ -31,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -44,7 +41,7 @@ struct Attachment
 	long long size = 0;
 };
 
-// one issuelink: the link type and the linked issue
+// A link to another issue
 struct Link
 {
 	std::string type;	// link type name, e.g. "Resolves"
@@ -53,10 +50,7 @@ struct Link
 	std::string summary;	// summary of the linked issue
 };
 
-// one comment on a ticket.  body is what Jira stores, in whatever form that
-// instance keeps it: plain text with wiki markup on a Server, and on a current
-// Cloud the /rest/api/2 endpoint still hands it over as text while its own editor
-// keeps something richer.  Read it; do not write it back through comment().
+// Comment on an issue
 struct Comment
 {
 	std::string id;
@@ -65,46 +59,31 @@ struct Comment
 	std::string body;
 };
 
-// What we ask an instance to send back, and how much of it at a time.  Part of
-// jiracpp_utils, not of the API: they are the shape of a request, not something
-// a caller tunes.  They are the one piece of that namespace above the classes,
-// because the search declaration names them as its defaults.
+// what we ask an instance to send back, and how much of it at a time
 namespace jiracpp_utils
 {
-	// per hit, what a search says about a ticket.  Name more fields if your JQL
-	// needs them; description, attachments and links never come back from a
-	// search, that is what IssueRef::fetch is for.
+	// what a search says per hit; the body of a ticket comes from IssueRef::fetch
 	inline constexpr const char* SEARCH_FIELDS = "summary,status,issuetype,project,assignee,created,updated";
 
-	// the whole ticket, for fetch(): everything an Issue carries beyond what a
-	// search already sends.  A doc node comes back for description on a current
-	// Cloud, so read it as a string only when it is one.  comment is the inline
-	// block, not the whole discussion -- see Issue::comments.
+	// what fetch() asks for; description is a doc node on a current Cloud
 	inline constexpr const char* ISSUE_FIELDS
-		= "summary,status,project,assignee,issuetype,issuelinks,attachment,created,updated,description,comment";
+		= "summary,status,project,assignee,issuetype,issuelinks,attachment,created,updated,description,comment,labels";
 
 	// the most a current Jira answers at once, and the most pages we ask for
 	enum { SEARCH_PAGE = 100, SEARCH_MAX_PAGES = 100 };
+
+	// asks per attachment, the first request counted
+	enum { DEFAULT_RETRIES = 3 };
 }
 
 class Jira;
 class Issue;
 
-// what a JQL search gives you per hit: enough to name a ticket, sort it and
-// pick the ones worth fetching.  The body -- description, attachments, links --
-// is Issue, and IssueRef::fetch is the step between them.  The split is Jira's
-// own: search answers with these, the issue endpoint answers with a ticket.
+// what a search gives per hit: enough to name a ticket and pick it
 class IssueRef
 {
 public:
-	// An issue is read out of an answer, and `from` is the instance that gave
-	// it: kept as a reference, so the verbs below need no Jira argument and there
-	// is no state where it is unset.  There is no other way to build one, which
-	// is what makes that safe -- as long as the Jira outlives the issues read
-	// from it, which it does when you hold one instance for a whole run.
-	// The one price: with a reference member the class is copy-constructible but
-	// not assignable.  Nothing here assigns an issue, and if something ever
-	// wants to, the compiler says so rather than leaving it pointing elsewhere.
+	// `from` is kept as a reference, so the verbs below need no Jira argument
 	IssueRef(Jira& from, const json& answer);
 
 	std::string key;	// e.g. DEMO-4271
@@ -114,14 +93,13 @@ public:
 	std::string project;
 	std::string created, updated;	// Jira's own timestamps, as it prints them
 	std::string assignee_id, assignee_name, assignee_display;
+	std::vector<std::string> labels;	// as the instance spells them; empty also when not asked for
 	json raw;
 
-	// the whole ticket: this is the index entry, fetch() is the issue.
-	// One request per hit, so ask for it only about the ones you need.
+	// the whole ticket: one request per hit
 	Issue fetch() const;
 
-	// the instance this came from: the verbs above go through it, and so does
-	// the rare call that wants the url or the credentials of an issue you hold.
+	// the instance this came from
 	Jira& jira;
 
 protected:
@@ -139,13 +117,7 @@ public:
 	std::vector<Link> links;	// the issuelinks as Jira reports them
 	std::vector<Comment> comments;	// what the answer carried, oldest first
 
-	// Comments come with the ticket as one block, and an instance answers that
-	// block with the first page of the discussion (50 today): comments_total is
-	// what the ticket says it has, -1 when the answer did not say -- no comment
-	// block at all (a search hit, or fields=comment left out), or a block with no
-	// total in it.  So comments.size() can be below comments_total, which
-	// comments_truncated() is the test for; the paginated /issue/<key>/comment
-	// endpoint is not wrapped (see TODO.md).
+	// comments come as one block, and an instance answers it with the first page
 	long comments_total = -1;
 	bool comments_truncated() const
 	{
@@ -155,28 +127,20 @@ public:
 	// assign the issue to the user with the given account id
 	void assign(std::string_view user_id);
 
-	// drop the assignee -- assign("") is not the same request, Jira wants
-	// accountId explicitly null to mean "nobody"
+	// drop the assignee: Jira wants accountId null, which assign("") is not
 	void unassign();
 
-	// write one field of this ticket.  `field` is what the update endpoint takes:
-	// an internal id such as customfield_20401.  A field's *name* means something
-	// only to JQL -- an update that names a field the instance does not know is
-	// answered 2xx having written nothing.
-	//
-	// The value is whatever shape that field wants: a string, a number, an array,
-	// {"id":"<workspace>:<object>"} for a CMDB/Assets reference.  null clears.
-	//
-	// A 2xx is not the answer to "did it change?": get the shape wrong and the
-	// instance answers 204 while dropping the value.  So the field is read back
-	// and compared, and this throws when it is not there afterwards.  Our copy is
-	// updated with what came back, so raw does not go stale behind your back.
+	// write one field by its internal id, then read it back: a 2xx can write nothing
 	void set_field(std::string field, const json& value);
 
-	// add a comment; returns the id Jira gave it ("" if it did not say).  It does
-	// not touch `comments`: that list is what the fetch read, and inventing the
-	// author and the timestamp of a comment we just made is not the same thing.
+	// add a comment, get its id ("" when the answer did not say)
 	std::string comment(std::string text);
+
+	// no partial update for a label list: a write replaces the whole array
+	bool has_label(std::string_view name) const;
+	void set_labels(std::vector<std::string> list);
+	void add_label(std::string_view name);
+	void remove_label(std::string_view name);
 };
 
 // ---------------------------------------------------------------- connection --
@@ -197,26 +161,22 @@ public:
 
 	struct Reply { int status = 0; std::string body; };
 
-	// What a download came back as.  Nothing is reported and little is thrown:
-	// an attachment that is missing is fatal for a ticket and a shrug for an
-	// optional plugin section, and only the caller has the words for the
-	// difference.  Read the flags, say it in your own voice.
+	// what a download came back as: read the flags, say it in your own voice
 	struct Download
 	{
 		bool done = false;	// the file is in place and complete
-		long long got = 0;	// bytes that arrived (0 = nothing arrived)
+		long long got = 0;	// bytes we now hold towards this file (0 = nothing)
 		long long want = 0;	// the size we asked for (0 = we did not know)
 		int status = 0;		// HTTP status of the last attempt (0 = no answer)
-		std::string error;		// what the instance said, err_text() already read
+		std::string error;	// what this answer means, on one line -- for printing
 		bool no_url = false;	// nothing was offered to download from
 		bool html = false;	// an HTML page came back (SSO / token rejected?)
-		// (got > 0 && !done && status 2xx && want > 0: it came down truncated)
+		bool broke = false;	// cut short, or never answered: <out>.part holds what came
+		fs::path out;	// the file this answer is about; <out>.part while incomplete
+		int attempts = 0;	// requests spent on it, the first one counted
 	};
 
-	// one httplib client per host, built on first use and kept.  The map owns
-	// them; client_for() hands out a borrowed pointer, good until this Jira goes
-	// away or probe() rebuilds the set.  A unique_ptr makes that the whole story
-	// -- and it is why a Jira is not copyable, which nothing here wants to be.
+	// one httplib client per host, built on first use: owning them is why a Jira is not copyable
 	std::map<std::string, std::unique_ptr<httplib::Client>> clients;
 
 	Reply get(std::string path);
@@ -232,16 +192,7 @@ public:
 	// one issue, every field the wrapper knows about; throws on a bad answer
 	Issue fetch(std::string key);
 
-	// a JQL query: everything it matches, paged for you; hits are IssueRefs.
-	//
-	// /rest/api/3/search/jql is what a current Jira has: a cursor (nextPageToken
-	// + isLast), no startAt, and no fields unless you name them.  Jira Server
-	// never had that endpoint, and we do not speak the deprecated /search it
-	// does have: it answers 404 and we say so.
-	//
-	// limit caps how many come back (0 = all of them, as far as SEARCH_PAGE *
-	// SEARCH_MAX_PAGES reaches); total is what the instance says it found, -1
-	// when it would not say; truncated says we stopped before the end.
+	// a JQL query, paged for you: total is what the instance says, -1 when it would not say
 	struct Search
 	{
 		std::vector<IssueRef> issues;
@@ -250,37 +201,24 @@ public:
 	};
 	Search search(std::string jql, long long limit = 0, std::string fields = jiracpp_utils::SEARCH_FIELDS);
 
-	// one attachment into the local file `out` (its content URL, its size)
-	Download download_attachment(const Attachment& att, std::string out);
+	// one attachment to a local file, asked for again while the answer looks like an accident
+	Download download_attachment(const Attachment&, fs::path out,
+		int retries = jiracpp_utils::DEFAULT_RETRIES);
 
-	// the same machinery for any file the instance serves: an absolute URL (a
-	// content link, usually on the storage host) or a path on this instance
-	// (a plugin's export).  A 303 to the storage behind Jira is followed by the
-	// client.  want = 0 means "we do not know how big it should be".
-	//
-	// The bytes arrive in <out>.part and are renamed at the end; <out> is never
-	// written any other way, so a file sitting there is a finished download.
-	// A transfer that did not finish never renames: killed in the middle, the
-	// part is left and the next call resumes it with a Range; answered short by
-	// the server, the part is deleted and the next call starts over.
-	// A local I/O failure throws; anything the *server* did is in Download.
-	Download download(std::string url, std::string out, long long want = 0);
+	// any file the instance serves: the bytes land in <out>.part, a whole file is renamed
+	Download download(std::string url, fs::path out, long long want = 0);
 
-	// rename into place, the last step of a download.  false when the rename
-	// failed -- the part file is then still there for the next run.
-	static bool move_file(std::string from, std::string to);
+	// rename into place: false leaves the part file for the next run
+	static bool move_file(const fs::path& from, const fs::path& to);
 
 	httplib::Client* client_for(std::string full_url);
 };
 
 // ------------------------------------------------------------------ plumbing --
-// not for callers: what the classes use among themselves.  Nothing from here
-// reaches the includer: a body that wants these names takes them with
-// `using namespace jiracpp_utils;` inside itself, never at file scope.
+// not for callers: what the classes use among themselves
 namespace jiracpp_utils
 {
-	// what a request came back as: an answer with a status, or status 0 when the
-	// connection never got one
+	// an answer with a status, or status 0 when the connection never got one
 	inline Jira::Reply as_reply(const httplib::Result& res)
 	{
 		if(!res)
@@ -288,9 +226,7 @@ namespace jiracpp_utils
 		return { res->status, res->body };
 	}
 
-	// the wrapper's own words: plain text on stderr, indented two spaces and
-	// nothing else -- no colour, no "ok", no level.  That part belongs to the
-	// program using this writes its own ok / skip / warn lines around it.
+	// the wrapper's own words: plain text on stderr, indented two spaces
 	inline void log(std::string_view what)
 	{
 		std::cerr << "  " << what << "\n";
@@ -309,12 +245,11 @@ namespace jiracpp_utils
 		return out;
 	}
 
-	// bytes in a file; 0 when there is no such file (a download asks a lot: is the
-	// part there, is it complete, is the answer empty?)
-	inline long long file_bytes(std::string path)
+	// bytes in a file, 0 when there is no such file
+	inline long long file_bytes(const fs::path& p)
 	{
 		std::error_code ec;
-		std::uintmax_t n = fs::file_size(path, ec);
+		std::uintmax_t n = fs::file_size(p, ec);
 		return ec ? 0 : (long long)n;
 	}
 	// "scheme://host[:port]" prefix of a URL
@@ -337,8 +272,7 @@ namespace jiracpp_utils
 		return end == std::string::npos ? "/" : full_url.substr(end);
 	}
 
-	// a value going into a query string.  JQL is full of spaces, quotes, & and =,
-	// and httplib sends the path we hand it exactly as it is.
+	// a value going into a query string
 	inline std::string url_encode(std::string s)
 	{
 		static const char* hex = "0123456789ABCDEF";
@@ -357,12 +291,7 @@ namespace jiracpp_utils
 		}
 		return out;
 	}
-	// Did the answer take what we wrote?  The instance says more around a reference
-	// than we sent it: an Assets field hands back {"workspaceId":…,"id":…,
-	// "objectId":…} for the {"id":…} we put in, and a multi-select answers in its
-	// own order.  So every entry we sent has to be in there, matched on its "id" when
-	// it has one and whole when it does not.  Anything simpler -- a string, a number,
-	// a bool, null to clear -- has to come back exactly as it went.
+	// did the answer take what we wrote: every entry we sent has to be in there
 	inline bool field_took(const json& got, const json& want)
 	{
 		auto same = [&](const json& g, const json& w)
@@ -394,6 +323,41 @@ namespace jiracpp_utils
 			return same(got, want);
 		return got == want;
 	}
+
+	// a label list out of an answer, in the order the instance gave it
+	inline std::vector<std::string> labels_of(const json& fields)
+	{
+		std::vector<std::string> out;
+		for(const json& l : fields.value("labels", json::array()))
+		{
+			if(l.is_string())
+				out.push_back(l.get<std::string>());
+			else if(l.is_object() && l.value("name", "") != "")
+				out.push_back(l.value("name", ""));
+		}
+		return out;
+	}
+
+	// the same label ignoring case, as Jira matches them
+	inline bool label_same(std::string_view a, std::string_view b)
+	{
+		if(a.size() != b.size())
+			return false;
+		for(size_t i = 0; i < a.size(); ++i)
+			if(std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i]))
+				return false;
+		return true;
+	}
+
+	// worth asking again: a cut transfer, a 5xx, or a whole answer of the wrong size
+	inline bool worth_asking(const Jira::Download& d)
+	{
+		if(d.no_url || d.html)
+			return false;
+		if(d.broke || d.status >= 500)
+			return true;
+		return d.status / 100 == 2;	// whole but of the wrong size, or no bytes at all
+	}
 }
 
 // -------------------------------------------------- the classes, out of line --
@@ -418,6 +382,8 @@ inline void IssueRef::read_fields(const json& j)
 	created = f.value("created", "");
 	updated = f.value("updated", "");
 
+	labels = jiracpp_utils::labels_of(f);
+
 	json assignee = f.value("assignee", json());
 	if(assignee.is_object())
 	{
@@ -427,8 +393,7 @@ inline void IssueRef::read_fields(const json& j)
 	}
 }
 
-// everything a search hit has is read by the base; this adds what only the
-// ticket itself sends
+// the base read what a search hit has; this adds what only the ticket sends
 inline Issue::Issue(Jira& from, const json& j) : IssueRef(from, j)
 {
 	json f = j.contains("fields") ? j["fields"] : json::object();
@@ -456,9 +421,7 @@ inline Issue::Issue(Jira& from, const json& j) : IssueRef(from, j)
 						link[side].value("fields", json::object()).value("summary", "")});
 		}
 
-	// the inline comment block.  An answer with no such block -- a search hit, or
-	// a fields list without comment -- leaves comments empty and comments_total
-	// at -1, which is "we were not told", not "this ticket is quiet".
+	// no block at all leaves comments_total at -1: we were not told, not that it is quiet
 	if(f.contains("comment") && f["comment"].is_object())
 	{
 		const json& block = f["comment"];
@@ -475,9 +438,7 @@ inline Issue::Issue(Jira& from, const json& j) : IssueRef(from, j)
 				c.updated = one.value("updated", "");
 				if(one.contains("body") && one["body"].is_string())
 					c.body = one["body"].get<std::string>();
-				// Cloud names the writer by accountId, a Server by login name, and
-				// displayName is the one thing both have -- the same spread the
-				// assignee fields cover above.
+				// Cloud names the writer by accountId, a Server by login name
 				json who = one.contains("author") ? one["author"] : json();
 				if(who.is_object())
 				{
@@ -490,8 +451,7 @@ inline Issue::Issue(Jira& from, const json& j) : IssueRef(from, j)
 	}
 }
 
-// a value *inside* a JQL query: Jira's rule -- wrap it in " and double any "
-// inside.  Worth doing once here: quoting is where a generated query breaks.
+// a value *inside* a JQL query: wrap it in " and double any " inside
 inline std::string jql_quote(std::string s)
 {
 	std::string out = "\"";
@@ -554,14 +514,12 @@ inline void Issue::assign(std::string_view user_id)
 		throw runtime_error("assign: " + key + " -> " + string(user_id) + ": HTTP " +
 			to_string(r.status) + " " + jira.err_text(r));
 	assignee_id = user_id;
-	// the name that goes with the new id we do not know, and the one we have is
-	// somebody else's now -- an empty display beats a wrong one
+	// the name for the new id we do not know, and the old one is somebody else's now
 	assignee_name.clear();
 	assignee_display.clear();
 }
 
-// accountId null is the unassign; the deprecated name null is kept for the
-// Server versions that still read it (Cloud ignores it).
+// accountId null is the unassign; name null is kept for the Servers that read it
 inline void Issue::unassign()
 {
 	using namespace std;
@@ -585,8 +543,7 @@ inline void Issue::set_field(std::string field, const json& value)
 		throw runtime_error("field " + field + ": " + key + ": HTTP " + to_string(r.status) +
 			" " + jira.err_text(r));
 
-	// read it back: asking for the one field keeps it cheap whatever the ticket
-	// carries, and it is the only way to know what the 2xx means
+	// read it back: the only way to know what the 2xx meant
 	Jira::Reply back = jira.get("/rest/api/2/issue/" + key + "?fields=" + field);
 	if(back.status / 100 != 2)
 		throw runtime_error("field " + field + ": cannot check " + key + ": HTTP " +
@@ -606,13 +563,65 @@ inline void Issue::set_field(std::string field, const json& value)
 		throw runtime_error("field " + field + ": " + key + ": accepted, but the field says " +
 			(got.is_null() ? "nothing" : got.dump()));
 
-	if(raw.contains("fields"))
-		raw["fields"][field] = got;
+	// keep our copy in step with the instance
+	if(!raw.contains("fields") || !raw["fields"].is_object())
+		raw["fields"] = json::object();
+	raw["fields"][field] = got;
 }
 
 
-// Jira answers with the comment it created; its id is what delete/edit need.
-// A plain string body is wiki markup on Server, markdown on Cloud.
+inline bool Issue::has_label(std::string_view name) const
+{
+	for(const std::string& l : labels)
+		if(jiracpp_utils::label_same(l, name))
+			return true;
+	return false;
+}
+
+// the whole list, written at once; an empty label is refused here rather than sent
+inline void Issue::set_labels(std::vector<std::string> list)
+{
+	using namespace std;
+	for(const string& l : list)
+		if(l.empty())
+			throw runtime_error("labels: " + key + ": an empty label is not a label");
+
+	json want = json::array();
+	for(const string& l : list)
+		want.push_back(l);
+	set_field("labels", want);
+
+	// what the instance kept, not what we asked it to keep
+	labels = jiracpp_utils::labels_of(raw.value("fields", json::object()));
+}
+
+// no request when the label is already there, under any spelling
+inline void Issue::add_label(std::string_view name)
+{
+	using namespace std;
+	if(name.empty())
+		throw runtime_error("labels: " + key + ": an empty label is not a label");
+	if(has_label(name))
+		return;
+	vector<string> next = labels;
+	next.emplace_back(name);
+	set_labels(next);
+}
+
+inline void Issue::remove_label(std::string_view name)
+{
+	using namespace std;
+	vector<string> next;
+	for(const string& l : labels)
+		if(!jiracpp_utils::label_same(l, name))
+			next.push_back(l);
+	if(next.size() == labels.size())
+		return;	// it was not there, under any spelling: nothing to write
+	set_labels(next);
+}
+
+
+// the id Jira gave the comment is what delete and edit need
 inline std::string Issue::comment(std::string text)
 {
 	using namespace std;
@@ -636,8 +645,7 @@ inline httplib::Client* Jira::client_for(std::string full_url)
 	cli->set_connection_timeout(30, 0);
 	cli->set_read_timeout(3600, 0);
 	cli->set_write_timeout(3600, 0);
-	// attachment downloads come back as 303 See Other -> the real storage;
-	// follow them (credentials are stripped on cross-host hops for us)
+	// attachments come back as 303 to the real storage: follow, credentials stripped on the hop
 	cli->set_follow_location(true);
 	if(insecure)
 		cli->enable_server_certificate_verification(false);
@@ -653,24 +661,43 @@ inline httplib::Client* Jira::client_for(std::string full_url)
 	return clients[base].get();
 }
 
-inline bool Jira::move_file(std::string from, std::string to)
+inline bool Jira::move_file(const fs::path& from, const fs::path& to)
 {
 	std::error_code ec;
 	fs::rename(from, to, ec);
 	return !ec;
 }
 
-inline Jira::Download Jira::download_attachment(const Attachment& att, std::string out)
-{
-	return download(att.content, out, att.size);
-}
-
-inline Jira::Download Jira::download(std::string raw_url, std::string out, long long want)
+inline Jira::Download Jira::download_attachment(const Attachment& att, fs::path out,
+	int retries)
 {
 	using namespace std;
 	using namespace jiracpp_utils;
 
 	Download d;
+	for(int ask = 1; ; ++ask)
+	{
+		d = download(att.content, out, att.size);
+		d.attempts = ask;
+		if(d.done || !worth_asking(d) || ask == retries)
+			break;
+		// said out loud before asking again
+		log(att.name + ": " + d.error + " -- asked " + to_string(ask) + " of " +
+			to_string(retries) + ", asking again");
+		// one second per ask already spent
+		std::this_thread::sleep_for(std::chrono::seconds(ask));
+	}
+	return d;
+}
+
+inline Jira::Download Jira::download(std::string raw_url, fs::path out, long long want)
+{
+	using namespace std;
+	using namespace jiracpp_utils;
+
+	Download d;
+	d.out = out;
+	d.attempts = 1;	// this call is one ask; download_attachment() counts its own
 	d.want = want;
 
 	// Jira hands out raw spaces / control characters in some content URLs
@@ -682,12 +709,12 @@ inline Jira::Download Jira::download(std::string raw_url, std::string out, long 
 			u += c;
 	}
 
-	// an absolute URL -- content links are, and they are not always on the host
-	// the api is on -- or a path on this instance
+	// an absolute URL -- content links are, and not always on the api's host -- or a path
 	bool absolute = u.compare(0, 4, "http") == 0;
 	if(u.empty() || (!absolute && u[0] != '/'))
 	{
 		d.no_url = true;
+		d.error = "no download URL offered";
 		return d;
 	}
 
@@ -696,22 +723,25 @@ inline Jira::Download Jira::download(std::string raw_url, std::string out, long 
 
 	for(int attempt = 0; ; ++attempt)
 	{
-		long long part_size = file_bytes(part.string());
+		long long part_size = file_bytes(part);
 
 		httplib::Headers headers = { { "X-Atlassian-Token", "no-check" } };
 		if(part_size > 0)
 			headers.emplace("Range", "bytes=" + to_string(part_size) + "-");
 
 		int status = 0;
+		long long claimed = -1;	// what this answer said it would send (-1: it did not say)
 		string err_body;
 		ofstream f;
 
 		auto handler = [&](const httplib::Response& res) -> bool
 		{
 			status = res.status;
-			// 206: the Range was honoured, append to the part
-			// 200: it was ignored, start over from scratch
-			f.open(part, ios::binary | ios::out | (res.status == 206 ? ios::app : ios::trunc));
+			claimed = res.has_header("Content-Length")
+				? (long long)res.get_header_value_u64("Content-Length") : -1;
+			// only a 2xx body goes into the part: an error body would break a resume
+			if(status / 100 == 2)
+				f.open(part, ios::binary | ios::out | (status == 206 ? ios::app : ios::trunc));
 			return true;	// even errors: collect the body for the error text
 		};
 		auto receiver = [&](const char* data, size_t len) -> bool
@@ -726,8 +756,10 @@ inline Jira::Download Jira::download(std::string raw_url, std::string out, long 
 			return true;
 		};
 
-		client_for(absolute ? u : url)->Get(absolute ? path_of(u) : u, headers, handler, receiver);
+		auto res = client_for(absolute ? u : url)->Get(absolute ? path_of(u) : u, headers, handler, receiver);
 		f.close();
+		// the transport gave up: no answer, or a connection that stopped mid-body
+		bool transport = res.error() != httplib::Error::Success;
 
 		// a Range we outgrew / a corrupted part: drop it and retry once
 		if(status == 416 && part_size > 0 && attempt == 0)
@@ -739,14 +771,19 @@ inline Jira::Download Jira::download(std::string raw_url, std::string out, long 
 		d.status = status;
 		if(status / 100 != 2)
 		{
-			fs::remove(part);
-			d.error = err_text({ status, err_body });
+			// nothing of this attempt went into the part, so what was there before it is still there
+			d.got = part_size;
+			d.broke = transport;
+			d.error = transport && status == 0
+				? httplib::to_string(res.error())
+				: "HTTP " + to_string(status) + " " + err_text({ status, err_body });
 			return d;
 		}
 
-		d.got = file_bytes(part.string());
+		d.got = file_bytes(part);
 		if(d.got == 0)
 		{
+			d.error = "a " + to_string(status) + " answer with no bytes in it";
 			fs::remove(part);
 			return d;
 		}
@@ -756,31 +793,49 @@ inline Jira::Download Jira::download(std::string raw_url, std::string out, long 
 		string first(4096, '\0');
 		head.read(&first[0], (streamsize)first.size());
 		first.resize((size_t)head.gcount());
-		static const regex html_re("<!doctype\\s+html|<html\\s*>", regex::ECMAScript | regex::icase);
+		static const regex html_re("^\\s*(<!doctype\\s+html|<html[\\s>])", regex::ECMAScript | regex::icase);
 		if(regex_search(first, html_re))
 		{
 			d.html = true;
 			d.got = 0;
+			d.error = "an HTML page instead of the file (token rejected / SSO redirect?)";
 			fs::remove(part);
 			return d;
 		}
 
-		// a truncated / broken download: delete it, so a re-run redoes it
+		// short of its own Content-Length: a wire that quit, not an instance with less to give
+		long long base = status == 206 ? part_size : 0;
+		if(claimed >= 0 && d.got - base < claimed)
+			transport = true;
+
+		if(transport)
+		{
+			d.broke = true;
+			// what arrived is not lost: naming the part says "half done" wherever this is printed
+			d.error = (res.error() != httplib::Error::Success
+				? httplib::to_string(res.error())
+				: "the answer stopped short of the size it announced")
+				+ " -- the bytes that came are kept in " + part.filename().string()
+				+ ", where the next ask starts from";
+			return d;
+		}
+
+		// whole but not the size asked for: the URL now serves something else, so the part goes
 		if(want > 0 && d.got != want)
 		{
+			d.error = "the file is not the size the ticket states";
 			fs::remove(part);
 			return d;
 		}
 
-		if(!move_file(part.string(), out))
+		if(!move_file(part, out))
 			throw runtime_error("cannot move " + part.filename().string() + " into place");
 		d.done = true;
 		return d;
 	}
 }
 
-// probe what the instance accepts, in the most likely order: a Server PAT wants
-// Bearer, a Cloud API token wants Basic email:token.
+// what the instance accepts, in the most likely order
 inline bool Jira::probe()
 {
 	using namespace std;
@@ -843,13 +898,15 @@ inline Issue Jira::fetch(std::string key)
 	using namespace std;
 	Reply r = get("/rest/api/2/issue/" + key + "?fields=" + jiracpp_utils::ISSUE_FIELDS);
 
+	// the key is in the complaint: a run that fetches many has to say which one failed
 	if(r.status / 100 != 2)
-		throw runtime_error("HTTP " + to_string(r.status) + " " + err_text(r));
+		throw runtime_error("fetch " + key + ": HTTP " + to_string(r.status) + " " + err_text(r));
 
 	json j;
 	try { j = json::parse(r.body); } catch(...) {}
 	if(!j.is_object())
-		throw runtime_error("unexpected JSON from " + url + " (wrong /rest/api version?)");
+		throw runtime_error("fetch " + key + ": unexpected JSON from " + url
+			+ " (wrong /rest/api version?)");
 
 	return Issue(*this, j);
 }
@@ -897,8 +954,7 @@ inline Jira::Search Jira::search(std::string jql, long long limit, std::string f
 			found.issues.push_back(IssueRef(*this, hit));
 		}
 
-		// the cursor is the whole idea: isLast says we are done, and an answer
-		// that gave no token is done whatever it says
+		// isLast says we are done, and no token means done whatever it says
 		bool last = true;
 		if(j.contains("isLast") && j["isLast"].is_boolean())
 			last = j["isLast"].get<bool>();

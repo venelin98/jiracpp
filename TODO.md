@@ -112,10 +112,11 @@ Agile, service desk, assets
 ## Fields read out of an answer today
 
 `Issue` takes `summary, status, issuetype, project, assignee, created, updated,
-description, attachment, issuelinks, comment`.  Not read, though the answer
-carries most of them:
+description, attachment, issuelinks, comment, labels` -- `labels` being the one of
+those with verbs of its own (`has_label`, `set_labels`, `add_label`,
+`remove_label`).  Not read, though the answer carries most of them:
 
-- `reporter`, `creator`, `priority`, `resolution`, `resolutiondate`, `labels`,
+- `reporter`, `creator`, `priority`, `resolution`, `resolutiondate`,
   `components`, `versions`, `fixVersions`, `duedate`, `environment`, `security`.
 - `watchers`, `votes`, `timeoriginalestimate`, `timeestimate`, `timespent`,
   `aggregatetime*`, `worklog`, `progress`, `subtasks`, `parent`, `issuelinks[].id`,
@@ -136,6 +137,16 @@ the assignee and comment author fields are four loose strings today), `Project`,
 
 ## Rough edges in what is there
 
+- `comment()` sends its argument as the comment `body`, and a body is **wiki
+  markup**: Textile 1.2 with Atlassian extensions (the `h3.` / `*bold*` /
+  `{{code}}` dialect; Confluence uses the same family).  It has no official file
+  extension -- tooling writes `.jwiki` for it, Confluence tooling sometimes
+  `.wiki`, and plain `.txt` is as good as anything, since the API only ever sees a
+  string.  Nothing here translates anything into it: text arrives as written and
+  goes out as written, which is why markdown in a comment (`### heading`,
+  `**bold**`) reaches the instance as markup it does not read -- a line starting
+  with `#` is a numbered list item.  Translation was tried in the tool and taken
+  out again; the cheaper fix is on the writing side, in whatever wrote the text.
 - `comment()` returns `""` when the answer named no id, which is also what a
   server that returned something unexpected looks like.
 - `comment()` does not touch `Issue::comments`: the list is what the fetch read,

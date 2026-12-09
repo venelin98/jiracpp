@@ -23,14 +23,11 @@ Jira jira("https://company.atlassian.net");
 jira.token = getenv("JIRA_API_TOKEN");
 jira.email = getenv("JIRA_EMAIL");          // Cloud: e-mail + API token
 
-if(!jira.probe())
-    return 1;
+if(!jira.probe())                       // email basic, user basic, bearer, api-token:
+    return 1;                           // the first one that works is kept in `mode`
 
 cout << format("Logged in as: {}\n", jira.me_display);
 ```
-
-`probe()` tries email basic, user basic, bearer, then `api-token` basic; the first
-2xx wins, and is kept in `mode`.
 
 ### Fetch an issue
 
@@ -43,12 +40,18 @@ cout << format("{}  {}  {}  {}\n", issue.key, issue.title, issue.status,
 
 | | |
 |---|---|
-| `Issue` | `key title type status project created updated assignee_id assignee_name assignee_display description` |
-| `issue.attachments` | `Attachment`: `id name content size` |
-| `issue.links` | `Link`: `type inward outward key summary` |
-| `issue.comments` | `Comment`: `id author_id author_name author_display created updated body` |
-| `issue.comments_total`, `issue.comments_truncated()` | how many the ticket says it has (−1 = it did not say), and whether what we hold is all of it |
-| `issue.raw` | the JSON as it came: the fields above are read out of it, and anything the wrapper does not model is still in there |
+| `key`, `title`, `type`, `project` | what it is |
+| `status`, `created`, `updated` | where it stands and when |
+| `assignee_id`, `assignee_name`, `assignee_display` | who owns it |
+| `labels` | its tags, in the instance's spelling |
+| `description` | the body |
+| `attachments` | `id`, `name`, `content` (the url), `size` |
+| `comments`, `comments_total` | the discussion, oldest first, and how many there really are |
+| `links` | `type`, `inward`/`outward`, and the `key`/`summary` of the other issue |
+| `raw` | the whole JSON as it came, for anything not modelled |
+
+A search hit is the smaller half of the same shape (`IssueRef`): key, title, type,
+status, project, dates, assignee, labels — and `fetch()` on it is the ticket.
 
 ### Read the comments
 
@@ -75,6 +78,23 @@ issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }
 issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
+### Read and edit the labels
+
+```cpp
+for(auto& l : issue.labels)
+    cout << l << ' ';
+
+if(issue.has_label("Needs-Trace"))         // Jira matches labels ignoring case
+    issue.remove_label("needs-trace");     // -> the list without it
+
+issue.add_label("waiting-on-reporter");    // no request at all when it is there
+issue.set_labels({ "audio", "verified" }); // the whole list, replaced
+```
+
+Jira has no partial update for a label list, so `add_label` / `remove_label` write the
+whole array: a label somebody else added after your `fetch()` goes away, as with any
+other field write.
+
 ### Search for issues
 
 ```cpp
@@ -92,36 +112,19 @@ for(auto& hit : found.issues)
 
 ```cpp
 for(auto& a : issue.attachments)
-{
-    auto d = jira.download_attachment(a, (dir / a.name).string());
-    if(!d.done)
-        cerr << format("{}: {}\n", a.name, d.error.empty() ? "failed" : d.error);
-}
-```
-
-| | |
-|---|---|
-| `done` | the file is in place and complete |
-| `got` / `want` | bytes that arrived / the size we asked for (0 = we did not know) |
-| `status` | HTTP status of the last attempt, 0 = no answer |
-| `error` | what the instance said, `err_text()` already read |
-| `no_url` / `html` | nothing was offered to download from / an HTML page came back: SSO redirect, token rejected |
-
-```cpp
-json idj = issue.raw["id"];
-string id = idj.is_string() ? idj.get<string>() : idj.dump();
-jira.download(format("/plugins/servlet/attachments-export?key={}&id={}", issue.key, id),
-    (dir / (issue.key + "_attachments.zip")).string());
+    // Downloads to dir/ATTACHMENT_NAME
+    jira.download_attachment(a, dir / a.name);
 ```
 
 ## Errors
 
-`fetch`, `search`, `assign`, `unassign`, `set_field` and `comment` throw
-`runtime_error` naming the verb, the key and the status.  `download` never throws
-about the server.  `err_text(Reply)` turns a Jira error body into one line when you
-use `get` / `post` / `put` directly.
+`fetch`, `search`, `assign`, `unassign`, `set_field`, `comment` and the label verbs
+throw `runtime_error` naming what they were doing: `fetch DEMO-42: HTTP 404 Issue does
+not exist or you do not have permission to view it.`  Downloads answer instead of
+throwing; `err_text(Reply)` turns a Jira error body into one line when you use
+`get` / `post` / `put` directly.
 
 ## License
 
-MIT, in `LICENSE`.  The header itself carries the copyright, the SPDX tag and a
-pointer to the licence.
+MIT -- the text is in `LICENSE`, the one place it is written out.  `jiracpp.hpp` carries
+the copyright and `SPDX-License-Identifier: MIT` in place of the text.
