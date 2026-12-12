@@ -59,6 +59,17 @@ struct Comment
 	std::string body;
 };
 
+// one move a ticket is allowed to make right now -- what moves a status, which
+// is not a field anyone can write
+struct Transition
+{
+	std::string id;		// as the instance numbers it
+	std::string name;		// what the instance calls the move ("Done", "Start Progress")
+	std::string to;		// the status it lands on ("" when it does not say)
+	std::string to_category;	// that status's group as the instance spells it -- done, and
+					// new/to_do or indeterminate/in_progress: see category_of
+};
+
 // what we ask an instance to send back, and how much of it at a time
 namespace jiracpp_utils
 {
@@ -83,13 +94,15 @@ class Issue;
 class IssueRef
 {
 public:
-	// `from` is kept as a reference, so the verbs below need no Jira argument
 	IssueRef(Jira& from, const json& answer);
 
 	std::string key;	// e.g. DEMO-4271
 	std::string title;	// summary
 	std::string type;	// issuetype name
 	std::string status;
+	std::string status_category;	// the group the status is in: new / indeterminate /
+						// done, or to_do / in_progress / done; "" when
+						// the answer had none.  category_of() folds the two
 	std::string project;
 	std::string created, updated;	// Jira's own timestamps, as it prints them
 	std::string assignee_id, assignee_name, assignee_display;
@@ -133,8 +146,29 @@ public:
 	// write one field by its internal id, then read it back: a 2xx can write nothing
 	void set_field(std::string field, const json& value);
 
+	// the moves this instance offers for the ticket, in its order
+	std::vector<Transition> transitions();
+
+	// move the ticket: TO is a status name, or a move id from transitions(), and the
+	// first move reaching it runs, with FIELDS on the screen it demands.  Already
+	// there: nothing is sent.  `status` and `status_category` follow, `raw` does not.
+	void set_status(std::string_view to, const json& fields = json::object());
+
+	// end the ticket, whatever this instance calls an ending
+	void resolve(const json& resolution = json());
+
+	// and put it back to work
+	void reopen();
+
+	// the half set_status and the two verbs above share: the POST, and our copy of
+	// the ticket afterwards.  ASKED is what the caller wanted, for the complaint.
+	void run_move(const Transition& move, const json& fields, std::string_view asked);
+
 	// add a comment, get its id ("" when the answer did not say)
 	std::string comment(std::string text);
+
+	// Delete a comment by ID
+	void delete_comment(std::string_view id);
 
 	// no partial update for a label list: a write replaces the whole array
 	bool has_label(std::string_view name) const;
@@ -150,10 +184,12 @@ public:
 	explicit Jira(std::string url_in) : url(std::move(url_in)) {}
 
 	std::string url;
-	std::string token, email, user;
 	bool insecure = false;
 
-	// the auth the instance accepted (probe), and who it is
+	// Credentials
+	std::string token, email, user;
+
+	// The auth the instance accepted (login), and who it is
 	enum Mode { NONE, BASIC_EMAIL, BASIC_USER, BEARER, BASIC_GUESS };
 	Mode mode = NONE;
 	std::string mode_name;
@@ -182,12 +218,13 @@ public:
 	Reply get(std::string path);
 	Reply post(std::string path, std::string body, std::string content_type = "application/json");
 	Reply put(std::string path, std::string body, std::string content_type = "application/json");
+	Reply del(std::string path);
 
 	// readable error text out of a Jira error body
 	std::string err_text(Reply);
 
-	// probe what auth the instance accepts, fill me_*; false when nothing worked
-	bool probe();
+	// log in: try each auth in turn, fill mode and me_*; false when none worked
+	bool login();
 
 	// one issue, every field the wrapper knows about; throws on a bad answer
 	Issue fetch(std::string key);
@@ -338,8 +375,8 @@ namespace jiracpp_utils
 		return out;
 	}
 
-	// the same label ignoring case, as Jira matches them
-	inline bool label_same(std::string_view a, std::string_view b)
+	// the same words ignoring case, as Jira matches a label, a status, a transition
+	inline bool same_word(std::string_view a, std::string_view b)
 	{
 		if(a.size() != b.size())
 			return false;
@@ -347,6 +384,64 @@ namespace jiracpp_utils
 			if(std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i]))
 				return false;
 		return true;
+	}
+
+	inline bool label_same(std::string_view a, std::string_view b)
+	{
+		return same_word(a, b);
+	}
+
+	// a string out of an answer, "" when the answer gave none; an id answered as a
+	// number becomes its digits
+	inline std::string text_of(const json& o, std::string_view key)
+	{
+		if(!o.is_object())
+			return {};
+		auto it = o.find(std::string(key));
+		if(it == o.end())
+			return {};
+		return it->is_string() ? it->get<std::string>() : (it->is_number() ? it->dump() : std::string());
+	}
+
+	// the three groups in one vocabulary: a Server's new / indeterminate / done, a
+	// Cloud's to_do / in_progress / done; "" for a key that is neither
+	inline std::string category_of(std::string_view key)
+	{
+		std::string k;
+		for(char c : std::string(key)) k += (char)std::tolower((unsigned char)c);
+		if(k == "done") return "done";
+		if(k == "new" || k == "to_do" || k == "todo") return "todo";
+		if(k == "indeterminate" || k == "in_progress" || k == "inprogress") return "doing";
+		return {};
+	}
+
+	// the moves on offer in one line, for a complaint about a move to name them
+	inline std::string transition_list(const std::vector<Transition>& moves)
+	{
+		std::string out;
+		for(const Transition& t : moves)
+		{
+			if(!out.empty()) out += " | ";
+			out += (t.to.empty() ? "?" : t.to) + " by " + (t.name.empty() ? t.id : t.name)
+				+ " (id " + t.id + ")";
+		}
+		return out;
+	}
+
+	// a move picked by the group its destination is in: the group is the one thing
+	// workflows agree on.  WHY and COMPLAINT make the message when nothing fits.
+	inline void move_to_category(Issue& issue, std::string_view group, const json& fields,
+		std::string_view why, std::string_view complaint)
+	{
+		std::vector<Transition> offered = issue.transitions();
+		const Transition* move = nullptr;
+		for(const Transition& t : offered)
+			if(category_of(t.to_category) == group) { move = &t; break; }
+		if(!move)
+			throw std::runtime_error(std::string(why) + ": " + issue.key + ": " + std::string(complaint)
+				+ (offered.empty() ? ": the instance offered no moves at all"
+					: "; it offers: " + transition_list(offered)));
+		issue.run_move(*move, fields, group);
 	}
 
 	// worth asking again: a cut transfer, a 5xx, or a whole answer of the wrong size
@@ -377,6 +472,8 @@ inline void IssueRef::read_fields(const json& j)
 	json f = j.contains("fields") ? j["fields"] : json::object();
 	title = f.value("summary", "?");
 	status = f.value("status", json::object()).value("name", "?");
+	status_category = jiracpp_utils::text_of(
+		f.value("status", json::object()).value("statusCategory", json::object()), "key");
 	type = f.value("issuetype", json::object()).value("name", "?");
 	project = f.value("project", json::object()).value("key", "");
 	created = f.value("created", "");
@@ -475,6 +572,11 @@ inline Jira::Reply Jira::put(std::string path, std::string body, std::string con
 	return jiracpp_utils::as_reply(client_for(url)->Put(path, body.c_str(), body.size(), content_type));
 }
 
+inline Jira::Reply Jira::del(std::string path)
+{
+	return jiracpp_utils::as_reply(client_for(url)->Delete(path));
+}
+
 inline std::string Jira::err_text(Reply r)
 {
 	using namespace std;
@@ -508,12 +610,15 @@ inline std::string Jira::err_text(Reply r)
 inline void Issue::assign(std::string_view user_id)
 {
 	using namespace std;
+
 	Jira::Reply r = jira.put("/rest/api/2/issue/" + key + "/assignee",
 		json{{ "accountId", user_id }}.dump(), "application/json");
 	if(r.status / 100 != 2)
 		throw runtime_error("assign: " + key + " -> " + string(user_id) + ": HTTP " +
 			to_string(r.status) + " " + jira.err_text(r));
+
 	assignee_id = user_id;
+
 	// the name for the new id we do not know, and the old one is somebody else's now
 	assignee_name.clear();
 	assignee_display.clear();
@@ -570,9 +675,133 @@ inline void Issue::set_field(std::string field, const json& value)
 }
 
 
+// which moves exist is the instance's business: ask it
+inline std::vector<Transition> Issue::transitions()
+{
+	using namespace std;
+	Jira::Reply r = jira.get("/rest/api/2/issue/" + key + "/transitions");
+	if(r.status / 100 != 2)
+		throw runtime_error("transitions: " + key + ": HTTP " + to_string(r.status) +
+			" " + jira.err_text(r));
+
+	json j;
+	try { j = json::parse(r.body); } catch(...) {}
+	vector<Transition> out;
+	for(const json& t : j.is_object() ? j.value("transitions", json::array()) : json::array())
+	{
+		if(!t.is_object())
+			continue;
+		Transition tr;
+		tr.id = jiracpp_utils::text_of(t, "id");
+		tr.name = jiracpp_utils::text_of(t, "name");
+		// a current instance names the destination and says what group it is in;
+		// an older one only names the move
+		if(t.contains("to") && t["to"].is_object())
+		{
+			tr.to = jiracpp_utils::text_of(t["to"], "name");
+			tr.to_category = jiracpp_utils::text_of(
+				t["to"].value("statusCategory", json::object()), "key");
+		}
+		if(!tr.id.empty() || !tr.name.empty())
+			out.push_back(tr);
+	}
+	return out;
+}
+
+inline void Issue::set_status(std::string_view to, const json& fields)
+{
+	using namespace std;
+	if(to.empty())
+		throw runtime_error("status: " + key + ": an empty status is not a status");
+	if(jiracpp_utils::same_word(status, to))
+		return;	// it says that already, under any spelling
+
+	vector<Transition> offered = transitions();
+	const Transition* move = nullptr;
+	for(const Transition& t : offered)
+		if(jiracpp_utils::same_word(t.to, to) || t.id == to)
+		{
+			move = &t;
+			break;	// several moves can reach one status; the instance's order chooses
+		}
+	if(!move)
+		throw runtime_error("status: " + key + ": nothing here reaches '" + string(to) + "'"
+			+ (offered.empty() ? ": the instance offered no moves at all"
+				: "; it offers: " + jiracpp_utils::transition_list(offered)));
+	run_move(*move, fields, to);
+}
+
+// the move itself: its id, the screen beside it, and what the ticket is afterwards
+inline void Issue::run_move(const Transition& move, const json& fields, std::string_view asked)
+{
+	using namespace std;
+	json body;
+	body["transition"]["id"] = move.id;
+	if(fields.is_object() && !fields.empty())
+		body["fields"] = fields;	// the screen a move can demand
+	Jira::Reply r = jira.post("/rest/api/2/issue/" + key + "/transitions", body.dump());
+	if(r.status / 100 != 2)
+		throw runtime_error("status: " + key + " '" + (move.name.empty() ? move.id : move.name) +
+			"' -> " + string(asked) + ": HTTP " + to_string(r.status) + " " + jira.err_text(r));
+
+	string now = move.to, group = move.to_category;
+	if(now.empty())
+	{
+		Jira::Reply back = jira.get("/rest/api/2/issue/" + key + "?fields=status");
+		if(back.status / 100 == 2)
+		{
+			json got;
+			try { got = json::parse(back.body).value("fields", json::object()); } catch(...) {}
+			json st = got.value("status", json::object());
+			now = jiracpp_utils::text_of(st, "name");
+			group = jiracpp_utils::text_of(st.value("statusCategory", json::object()), "key");
+		}
+		if(now.empty())
+		{
+			jiracpp_utils::log("status: " + key + ": the move was made, but the instance "
+				"would not say what the ticket is now");
+			now = string(asked);	// the word we were asked with
+		}
+	}
+	status = now;
+	status_category = group;	// empty when this instance does not say it
+}
+
+// The move whose destination this instance calls over: "Done", "Closed" and
+// "Resolved" all end it, none of those words asked for.  RESOLUTION is what the ending
+// screen wants: a name as the resolution, an object as the whole screen, nothing by
+// default.  No-op when the ticket is already over; throws naming the moves there are.
+inline void Issue::resolve(const json& resolution)
+{
+	using namespace std;
+	if(jiracpp_utils::category_of(status_category) == "done")
+		return;	// it is over, whatever this project calls it
+
+	json fields = json::object();
+	if(resolution.is_string())
+		fields["resolution"]["name"] = resolution.get<string>();
+	else if(resolution.is_object())
+		fields = resolution;	// the whole screen
+	else if(!resolution.is_null())
+		throw runtime_error("resolve: " + key + ": a resolution is a name or an object");
+
+	jiracpp_utils::move_to_category(*this, "done", fields, "resolve", "no move here ends the ticket");
+}
+
+// The move whose destination this instance calls not started yet, however the project
+// named it.  No fields.  No-op when the ticket is already open; throws when no move
+// here opens it, naming the moves there are.
+inline void Issue::reopen()
+{
+	if(jiracpp_utils::category_of(status_category) == "todo")
+		return;	// it is already open
+	jiracpp_utils::move_to_category(*this, "todo", json::object(), "reopen",
+		"no move here puts the ticket back to work");
+}
+
 inline bool Issue::has_label(std::string_view name) const
 {
-	for(const std::string& l : labels)
+	for(std::string l : labels)
 		if(jiracpp_utils::label_same(l, name))
 			return true;
 	return false;
@@ -633,9 +862,23 @@ inline std::string Issue::comment(std::string text)
 	try { return json::parse(r.body).value("id", ""); } catch(...) { return ""; }
 }
 
+inline void Issue::delete_comment(std::string_view id)
+{
+	using namespace std;
+	if(id.empty())
+		throw runtime_error("delete_comment: " + key + ": no comment id");
+	Jira::Reply r = jira.del("/rest/api/2/issue/" + key + "/comment/" + string(id));
+	if(r.status / 100 != 2)
+		throw runtime_error("delete_comment: " + key + ": HTTP " + to_string(r.status) +
+			" " + jira.err_text(r));
+	comments.erase(std::remove_if(comments.begin(), comments.end(),
+		[&](const Comment& c) { return c.id == id; }), comments.end());
+}
+
 inline httplib::Client* Jira::client_for(std::string full_url)
 {
 	using namespace std;
+
 	string base = jiracpp_utils::base_of(full_url);
 	auto it = clients.find(base);
 	if(it != clients.end())
@@ -658,6 +901,7 @@ inline httplib::Client* Jira::client_for(std::string full_url)
 		default: break;
 	}
 	clients[base] = move(cli);
+
 	return clients[base].get();
 }
 
@@ -687,6 +931,7 @@ inline Jira::Download Jira::download_attachment(const Attachment& att, fs::path 
 		// one second per ask already spent
 		std::this_thread::sleep_for(std::chrono::seconds(ask));
 	}
+
 	return d;
 }
 
@@ -835,18 +1080,20 @@ inline Jira::Download Jira::download(std::string raw_url, fs::path out, long lon
 	}
 }
 
-// what the instance accepts, in the most likely order
-inline bool Jira::probe()
+// Every auth we can ask for, in the most likely order; the first that works wins
+inline bool Jira::login()
 {
 	using namespace std;
 	using namespace jiracpp_utils;
 
+	// Authentication modes we can try
 	vector<pair<Mode, string>> tries;
 	if(!email.empty()) tries.push_back({ BASIC_EMAIL, "email" });
 	if(!user.empty())  tries.push_back({ BASIC_USER, "user" });
 	tries.push_back({ BEARER, "bearer" });
 	if(email.empty() && user.empty()) tries.push_back({ BASIC_GUESS, "guess" });
 
+	// Try each, if any succeeds use it
 	for(pair<Mode, string>& t : tries)
 	{
 		mode = t.first;
@@ -855,9 +1102,10 @@ inline bool Jira::probe()
 		{
 			Reply r = get(ep);
 			bool good = r.status / 100 == 2;
-			log("auth '" + t.second + "' via " + ep + " -> HTTP " + to_string(r.status));
+
 			if(good)
 			{
+				mode_name = t.second;	// the word for it, the same one the failure names
 				try
 				{
 					json j = json::parse(r.body);
@@ -867,28 +1115,30 @@ inline bool Jira::probe()
 						? j["displayName"].get<string>() : (me_name.empty() ? "?" : me_name);
 				}
 				catch(...) {}
-				mode_name = t.second;
-				log("authenticated as " + me_display +
-					(me_name.empty() ? "" : " (" + me_name + ")") +
-					(me_id.empty() ? "" : " [" + me_id + "]") +
-					" -- auth: " + mode_name);
+
 				return true;
 			}
-			// 401/403 = wrong credentials: the api version does not matter
+
+			// 401/403 = wrong credentials
 			if(r.status == 401 || r.status == 403)
 				break;
 		}
 	}
+
+	// Couldn't connect with any of the modes
 	mode = NONE;
 	mode_name.clear();
 	clients.clear();
 	string tried;
+
+	// Log the failure
 	for(pair<Mode, string>& t : tries)
 	{
 		if(!tried.empty()) tried += " ";
 		tried += t.second;
 	}
 	log("authentication failed (tried: " + tried + ") -- check the token / --email / --user");
+
 	return false;
 }
 

@@ -2,8 +2,8 @@
 
 What `jiracpp.hpp` does not do yet.  The wrapper covers the short path: log in,
 read a ticket, read the discussion of a ticket, download its attachments, write a
-comment, assign it, set a field, run a JQL search.  Everything below is what a
-program that keeps growing on top of it runs into next.
+comment, assign it, set a field, move it to another status, run a JQL search.
+Everything below is what a program that keeps growing on top of it runs into next.
 
 Ordered roughly by how soon a caller hits the gap, not by how hard it is.
 
@@ -27,7 +27,7 @@ Ordered roughly by how soon a caller hits the gap, not by how hard it is.
   `503` with a `Retry-After`.
 - The timeouts are constants (`30 s` connect, `3600 s` read/write) -- a caller
   cannot set them, and the download of a 2 GB attachment wants different numbers
-  from a `myself` probe.
+  from a `myself` request.
 - No resumable download: an attachment that dies at 90% starts again from 0.
 - No concurrency: `fetch()` is one request per ticket, and a search of 200 hits
   fetches serially.
@@ -62,22 +62,46 @@ Links, subtasks, epics
   (`customfield_10020` on a Server, a named field on a current Cloud), so it needs
   the metadata lookup below before it can be wrapped honestly.
 
+A ticket that is not there yet
+
+- `POST /rest/api/2/issue`: nothing here can make a ticket.  Every verb starts from
+  one that already exists, and making one needs `createmeta` for the required
+  fields -- so the two belong together.
+- `DELETE /rest/api/2/issue/<key>`: the same at the other end (needs `del()`).
+- a ticket in the wrong project, or a Bug that should have been a Task: `PUT
+  /issue/<key>/move` on a Server, a write of `issuetype` and `project` on a Cloud,
+  which drags the fields the new type does not have behind it.
+- archive and restore (`POST /issue/<key>/archive`, Cloud): tidying a project
+  without deleting the history in it.
+
 Workflow
 
-- `/issue/<key>/transitions` and `POST /issue/<key>/transitions`: an assign does
-  not move a ticket.  Without this the wrapper can change an owner but cannot
-  close, resolve or reopen anything.
 - `/issue/createmeta` and `/issue/<key>/editmeta`: which fields a project's issue
   type has, which are required to create one, and -- the part that keeps
-  `set_field` honest -- the internal id of a field a user calls by name.
+  `set_field` and `set_status` honest -- the internal id of a field a user calls
+  by name, and the fields a given transition demands.  Which fields a move wants
+  is learned today by being refused.  Two ends of that are cheap: a Server answers
+  `GET .../transitions?expand=fields` with the fields a move demands, and the POST
+  takes the incremental `update` arrays next to `fields`, which `set_status` does
+  not send.
 
 People
 
 - `/user`, `/user/search` (Cloud: `/users/search` with `startIndex`, `maxResults`,
-  `query`): `probe()` learns our own account id, and that is the only one
+  `query`): `login()` learns our own account id, and that is the only one
   available.  Assigning by display name, or asking "who else is on this", needs
   a lookup.
 - `/user/groups`, `/group`, application roles.
+- `reporter`: neither read nor written -- and on a Server it is not an editable
+  field at all, it wants `PUT /issue/<key>/attributes/reporter`.
+
+The instance, and state of our own
+
+- `GET /rest/api/2/serverInfo` (deployment type, version): the honest way to tell a
+  Cloud from a Server and pick `/rest/api/2` from `/rest/api/3`, instead of
+  `login()` trying both and hoping.
+- `/issue/<key>/properties`: a name to json blob of our own, kept on the ticket --
+  where a script remembers what it did to it last.
 
 Watchers, votes, notification
 
@@ -101,6 +125,8 @@ Search, second half
   1000 hits: past that the answer wants `/rest/api/3/search/approximate` or JQL
   paging with a `nextPageToken`.
 - saved filters (`/filter`, `/filter/<id>`), and `jql` search by filter id.
+- `/rest/api/2/labels?query=`: the names an instance knows, which is what a label
+  picker autocompletes from; the verbs here see one ticket's list only.
 
 Agile, service desk, assets
 
@@ -122,8 +148,11 @@ those with verbs of its own (`has_label`, `set_labels`, `add_label`,
   `aggregatetime*`, `worklog`, `progress`, `subtasks`, `parent`, `issuelinks[].id`,
   `comment[].updateAuthor`, `comment[].visibility`.
 - `project`: only the key.  No name, id or avatar.
-- `status`: only the name -- not the category (To Do / In Progress / Done), which
-  is what "is this finished" actually means, and not the id.
+- `status`: the name, and the group it belongs to (`status_category`: the Server's
+  `new` / `indeterminate`, the Cloud's `to_do` / `in_progress`, `done` in both,
+  folded by `category_of`) -- which is what "is this finished" asks.  Not read: the
+  status' own id, the category's name and colour, and the id of a transition's
+  destination (`Transition::to_category` has its group, `to` has its name).
 - `description` on a current Cloud is a doc node, not a string: it is left empty
   here rather than flattened.  Turning ADF into text (and back) is its own job.
 
@@ -131,7 +160,7 @@ those with verbs of its own (`has_label`, `set_labels`, `add_label`,
 
 `User` (a struct with `accountId / name / displayName / emailAddress / avatar` --
 the assignee and comment author fields are four loose strings today), `Project`,
-`Status`, `IssueType`, `Priority`, `Component`, `Version`, `Transition`,
+`Status`, `IssueType`, `Priority`, `Component`, `Version`,
 `Worklog`, `Watcher`, `Vote`, `RemoteLink`, `Property`, `ChangelogEntry`, `Sprint`,
 `Board`.
 
@@ -152,6 +181,24 @@ the assignee and comment author fields are four loose strings today), `Project`,
 - `comment()` does not touch `Issue::comments`: the list is what the fetch read,
   so a comment just posted is not in it.  Filling in the author and the timestamp
   ourselves would be inventing them.
+- `set_field` writes `fields`, which replaces: the endpoint's `update` arrays
+  (`add` / `remove` for a multi-select, a component, a fix version) are never sent,
+  so a list field is a read-modify-write the caller has to do itself -- the label
+  verbs do that internally, and pay a read for it.
+- `set_status` matches a status or a move by name and posts its id; `resolve()` and
+  `reopen()` pick by the group instead.  Neither can say in advance what a move
+  demands: an ending screen that wants a resolution answers 400 until the caller
+  names one -- the `editmeta` / `expand=fields` lookup above is what would let it be
+  asked for before being refused.
+- `set_status` asks for the destination by its name: what a move is *called* is not
+  accepted ("Start Progress" is a button, not a place a ticket sits), and an
+  instance that does not say where its moves land can then only be asked by id.
+  Several moves reach one status (`Done` by Close, by Resolve) and the first the
+  instance offers wins; an id from `transitions()` is the only way to pick the other.
+- `resolve()` and `reopen()` match the group of a move's destination, so a transition
+  list that carries no `to.statusCategory` gives them nothing to match on and they
+  say there is no such move.  The same `expand=fields` answer above is what a real
+  instance would be checked against.
 - `search()` asks for a fixed field list (`SEARCH_FIELDS`); a caller that wants
   more must pass its own string, and there is no way to ask for "all".
 - `sanitize_name()` replaces `/` and keeps spaces, which is a policy, not a rule:
@@ -164,6 +211,6 @@ the assignee and comment author fields are four loose strings today), `Project`,
 ## Deliberately not here
 
 - `/rest/api/3` ADF document handling in both directions (see `description`).
-- Sessions, cookies, OAuth 2.0 refresh, mTLS: the four auth schemes `probe()`
+- Sessions, cookies, OAuth 2.0 refresh, mTLS: the four auth schemes `login()`
   tries cover token/basic/bearer with a static secret.
 - Anything async: the wrapper is a blocking header, and that is the deal.

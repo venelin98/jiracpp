@@ -23,7 +23,7 @@ Jira jira("https://company.atlassian.net");
 jira.token = getenv("JIRA_API_TOKEN");
 jira.email = getenv("JIRA_EMAIL");          // Cloud: e-mail + API token
 
-if(!jira.probe())                       // email basic, user basic, bearer, api-token:
+if(!jira.login())                       // email basic, user basic, bearer, api-token:
     return 1;                           // the first one that works is kept in `mode`
 
 cout << format("Logged in as: {}\n", jira.me_display);
@@ -50,32 +50,28 @@ cout << format("{}  {}  {}  {}\n", issue.key, issue.title, issue.status,
 | `links` | `type`, `inward`/`outward`, and the `key`/`summary` of the other issue |
 | `raw` | the whole JSON as it came, for anything not modelled |
 
-A search hit is the smaller half of the same shape (`IssueRef`): key, title, type,
-status, project, dates, assignee, labels — and `fetch()` on it is the ticket.
 
 ### Read the comments
 
 ```cpp
 for(auto& c : issue.comments)
+    //                             Time,      Creator,          Content
     cout << format("{}  {}: {}\n", c.created, c.author_display, c.body);
-
-if(issue.comments_total >= 0 && issue.comments_truncated())
-    cout << format("... and {} more\n", issue.comments_total - (long)issue.comments.size());
 ```
 
 ### Write a comment
 
 ```cpp
-issue.comment("logs are in the attachment, closing this out");   // -> the id of the new comment
+std::string id = issue.comment("logs are in the attachment, closing this out");
+issue.delete_comment(id);      // the instance answers with nothing; our copy of the discussion drops it
+```
 
+### Assign the issue
+
+```
 issue.assign(jira.me_id);           // to yourself
 issue.assign("5f1b2c3d4e5f6a7b8c"); // to anyone, by account id
 issue.unassign();                   // nobody
-
-// A field is named by its internal id (`customfield_NNNNN`), never by its name
-issue.set_field("customfield_10010", "Widget");   // a pick list, a date, an Assets reference...
-issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }));
-issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
 ### Read and edit the labels
@@ -91,9 +87,24 @@ issue.add_label("waiting-on-reporter");    // no request at all when it is there
 issue.set_labels({ "audio", "verified" }); // the whole list, replaced
 ```
 
-Jira has no partial update for a label list, so `add_label` / `remove_label` write the
-whole array: a label somebody else added after your `fetch()` goes away, as with any
-other field write.
+### Move a ticket in the workflow
+
+```cpp
+for(auto& t : issue.transitions())      // what this instance offers right now
+    cout << format("{}  {} -> {} [{}]\n", t.id, t.name, t.to, t.to_category);
+
+issue.set_status("Done");               // the move that lands on Done
+issue.set_status("Resolved", json{{ "resolution", json{{ "name", "Done" }} }});
+issue.set_status("31");                 // or a move id from the list above
+
+issue.resolve();                        // the move that ends it, picked by its group
+issue.resolve("Fixed");                 // with the resolution that screen wants
+issue.resolve(json{{ "resolution", json{{ "id", "10001" }} }});  // ... or the whole screen
+issue.reopen();                         // the move back to work, picked the same way
+```
+
+A status is not a field: it moves by a transition, and which ones exist is the
+instance's business.
 
 ### Search for issues
 
@@ -116,9 +127,20 @@ for(auto& a : issue.attachments)
     jira.download_attachment(a, dir / a.name);
 ```
 
+### Set custom fields
+
+```
+// A field is named by its internal id (`customfield_NNNNN`), never by its name
+issue.set_field("customfield_10010", "Widget");   // a pick list, a date, an Assets reference...
+issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }));
+issue.set_field("customfield_10010", nullptr);    // cleared
+```
+
+
 ## Errors
 
-`fetch`, `search`, `assign`, `unassign`, `set_field`, `comment` and the label verbs
+`fetch`, `search`, `assign`, `unassign`, `set_field`, `set_status`, `resolve`, `reopen`,
+`comment`, `delete_comment` and the label verbs
 throw `runtime_error` naming what they were doing: `fetch DEMO-42: HTTP 404 Issue does
 not exist or you do not have permission to view it.`  Downloads answer instead of
 throwing; `err_text(Reply)` turns a Jira error body into one line when you use
