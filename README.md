@@ -34,13 +34,13 @@ cout << format("Logged in as: {}\n", jira.me_display);
 ```cpp
 Issue issue = jira.fetch("DEMO-4271");
 
-cout << format("{}  {}  {}  {}\n", issue.key, issue.title, issue.status,
+cout << format("{}  {}  {}  {}\n", issue.key, issue.summary, issue.status,
     issue.assignee_display.empty() ? "nobody" : issue.assignee_display);
 ```
 
 | | |
 |---|---|
-| `key`, `title`, `type`, `project` | what it is |
+| `key`, `summary`, `type`, `project` | what it is |
 | `status`, `created`, `updated` | where it stands and when |
 | `assignee_id`, `assignee_name`, `assignee_display` | who owns it |
 | `labels` | its tags, in the instance's spelling |
@@ -96,11 +96,6 @@ for(auto& t : issue.transitions())      // what this instance offers right now
 issue.set_status("Done");               // the move that lands on Done
 issue.set_status("Resolved", json{{ "resolution", json{{ "name", "Done" }} }});
 issue.set_status("31");                 // or a move id from the list above
-
-issue.resolve();                        // the move that ends it, picked by its group
-issue.resolve("Fixed");                 // with the resolution that screen wants
-issue.resolve(json{{ "resolution", json{{ "id", "10001" }} }});  // ... or the whole screen
-issue.reopen();                         // the move back to work, picked the same way
 ```
 
 A status is not a field: it moves by a transition, and which ones exist is the
@@ -116,7 +111,7 @@ cout << format("Found issues: {} of {}\n", found.issues.size(), found.total);
 
 // Print results
 for(auto& hit : found.issues)
-    cout << format("{}  {}  {}\n", hit.key, hit.status, hit.title);
+    cout << format("{}  {}  {}\n", hit.key, hit.status, hit.summary);
 ```
 
 ### Download attachments
@@ -136,10 +131,19 @@ issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }
 issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
+The write is verified by reading the field back — a 204 only means the instance
+understood the request, not that it stored anything.  What you wrote is matched as
+a *pattern*: every key you named has to come back with the value you gave it, and
+whatever the instance adds around it is ignored (the `id` and `self` of an option,
+the `displayName` of a user).  So an option can be written as
+`json{{"value", "Closed by mistake"}}` although the field answers with an id and a
+self beside it; a key you named that came back changed or missing throws, naming
+what the field says now.
+
 
 ## Errors
 
-`fetch`, `search`, `assign`, `unassign`, `set_field`, `set_status`, `resolve`, `reopen`,
+`fetch`, `search`, `assign`, `unassign`, `set_field`, `set_status`,
 `comment`, `delete_comment` and the label verbs
 throw `runtime_error` naming what they were doing: `fetch DEMO-42: HTTP 404 Issue does
 not exist or you do not have permission to view it.`  Downloads answer instead of

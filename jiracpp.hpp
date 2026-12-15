@@ -67,7 +67,7 @@ struct Transition
 	std::string name;		// what the instance calls the move ("Done", "Start Progress")
 	std::string to;		// the status it lands on ("" when it does not say)
 	std::string to_category;	// that status's group as the instance spells it -- done, and
-					// new/to_do or indeterminate/in_progress: see category_of
+					// new/to_do or indeterminate/in_progress
 };
 
 // what we ask an instance to send back, and how much of it at a time
@@ -97,12 +97,12 @@ public:
 	IssueRef(Jira& from, const json& answer);
 
 	std::string key;	// e.g. DEMO-4271
-	std::string title;	// summary
+	std::string summary;	// fields.summary, the ticket's one-liner
 	std::string type;	// issuetype name
 	std::string status;
 	std::string status_category;	// the group the status is in: new / indeterminate /
 						// done, or to_do / in_progress / done; "" when
-						// the answer had none.  category_of() folds the two
+						// the answer had none
 	std::string project;
 	std::string created, updated;	// Jira's own timestamps, as it prints them
 	std::string assignee_id, assignee_name, assignee_display;
@@ -150,19 +150,17 @@ public:
 	std::vector<Transition> transitions();
 
 	// move the ticket: TO is a status name, or a move id from transitions(), and the
-	// first move reaching it runs, with FIELDS on the screen it demands.  Already
-	// there: nothing is sent.  `status` and `status_category` follow, `raw` does not.
-	void set_status(std::string_view to, const json& fields = json::object());
+	// first move reaching it runs, with FIELDS on the screen it demands and UPDATE as
+	// the update block -- a comment travels there, not in fields.  Already there:
+	// nothing is sent.  `status` and `status_category` follow, `raw` does not.
+	void set_status(std::string_view to, const json& fields = json::object(),
+		const json& update = json::object());
 
-	// end the ticket, whatever this instance calls an ending
-	void resolve(const json& resolution = json());
-
-	// and put it back to work
-	void reopen();
-
-	// the half set_status and the two verbs above share: the POST, and our copy of
-	// the ticket afterwards.  ASKED is what the caller wanted, for the complaint.
-	void run_move(const Transition& move, const json& fields, std::string_view asked);
+	// set_status's half: the POST, and our copy of the ticket afterwards.  ASKED is
+	// what the caller wanted, for the complaint; UPDATE is the update block the move
+	// may want (a comment), empty by default.
+	void run_move(const Transition& move, const json& fields, std::string_view asked,
+		const json& update = json::object());
 
 	// add a comment, get its id ("" when the answer did not say)
 	std::string comment(std::string text);
@@ -328,16 +326,26 @@ namespace jiracpp_utils
 		}
 		return out;
 	}
-	// did the answer take what we wrote: every entry we sent has to be in there
+	// did the answer take what we wrote: every entry we sent has to be in there.
+	// What we wrote is a pattern, not a shape: an instance hands a value back
+	// enriched, so {"value":"Closed by mistake"} is answered as
+	// {"id":"1958722","self":"…/customFieldOption/1958722","value":"Closed by
+	// mistake"}.  Every key we named has to be there with the value we named, and
+	// what the instance added beside it is its own business -- a strict == would
+	// call a write that landed a failed one.  A key that came back missing or
+	// changed is still a write that did not land.  The same rule one level down:
+	// a list entry we named has to be somewhere in the answer it landed in.
 	inline bool field_took(const json& got, const json& want)
 	{
-		auto same = [&](const json& g, const json& w)
+		if(want.is_object())
 		{
-			if(w.is_object() && w.contains("id"))
-				return g.is_object() && g.value("id", json()) == w["id"];
-			return g == w;
-		};
-
+			if(!got.is_object())
+				return false;
+			for(const auto& kv : want.items())
+				if(!got.contains(kv.key()) || !field_took(got[kv.key()], kv.value()))
+					return false;
+			return true;
+		}
 		if(want.is_array())
 		{
 			if(!got.is_array())
@@ -346,7 +354,7 @@ namespace jiracpp_utils
 			{
 				bool found = false;
 				for(const json& g : got)
-					if(same(g, w))
+					if(field_took(g, w))
 					{
 						found = true;
 						break;
@@ -356,8 +364,6 @@ namespace jiracpp_utils
 			}
 			return true;
 		}
-		if(want.is_object())
-			return same(got, want);
 		return got == want;
 	}
 
@@ -403,18 +409,6 @@ namespace jiracpp_utils
 		return it->is_string() ? it->get<std::string>() : (it->is_number() ? it->dump() : std::string());
 	}
 
-	// the three groups in one vocabulary: a Server's new / indeterminate / done, a
-	// Cloud's to_do / in_progress / done; "" for a key that is neither
-	inline std::string category_of(std::string_view key)
-	{
-		std::string k;
-		for(char c : std::string(key)) k += (char)std::tolower((unsigned char)c);
-		if(k == "done") return "done";
-		if(k == "new" || k == "to_do" || k == "todo") return "todo";
-		if(k == "indeterminate" || k == "in_progress" || k == "inprogress") return "doing";
-		return {};
-	}
-
 	// the moves on offer in one line, for a complaint about a move to name them
 	inline std::string transition_list(const std::vector<Transition>& moves)
 	{
@@ -426,22 +420,6 @@ namespace jiracpp_utils
 				+ " (id " + t.id + ")";
 		}
 		return out;
-	}
-
-	// a move picked by the group its destination is in: the group is the one thing
-	// workflows agree on.  WHY and COMPLAINT make the message when nothing fits.
-	inline void move_to_category(Issue& issue, std::string_view group, const json& fields,
-		std::string_view why, std::string_view complaint)
-	{
-		std::vector<Transition> offered = issue.transitions();
-		const Transition* move = nullptr;
-		for(const Transition& t : offered)
-			if(category_of(t.to_category) == group) { move = &t; break; }
-		if(!move)
-			throw std::runtime_error(std::string(why) + ": " + issue.key + ": " + std::string(complaint)
-				+ (offered.empty() ? ": the instance offered no moves at all"
-					: "; it offers: " + transition_list(offered)));
-		issue.run_move(*move, fields, group);
 	}
 
 	// worth asking again: a cut transfer, a 5xx, or a whole answer of the wrong size
@@ -470,7 +448,7 @@ inline IssueRef::IssueRef(Jira& from, const json& j) : jira(from)
 inline void IssueRef::read_fields(const json& j)
 {
 	json f = j.contains("fields") ? j["fields"] : json::object();
-	title = f.value("summary", "?");
+	summary = f.value("summary", "?");
 	status = f.value("status", json::object()).value("name", "?");
 	status_category = jiracpp_utils::text_of(
 		f.value("status", json::object()).value("statusCategory", json::object()), "key");
@@ -708,7 +686,7 @@ inline std::vector<Transition> Issue::transitions()
 	return out;
 }
 
-inline void Issue::set_status(std::string_view to, const json& fields)
+inline void Issue::set_status(std::string_view to, const json& fields, const json& update)
 {
 	using namespace std;
 	if(to.empty())
@@ -728,17 +706,20 @@ inline void Issue::set_status(std::string_view to, const json& fields)
 		throw runtime_error("status: " + key + ": nothing here reaches '" + string(to) + "'"
 			+ (offered.empty() ? ": the instance offered no moves at all"
 				: "; it offers: " + jiracpp_utils::transition_list(offered)));
-	run_move(*move, fields, to);
+	run_move(*move, fields, to, update);
 }
 
 // the move itself: its id, the screen beside it, and what the ticket is afterwards
-inline void Issue::run_move(const Transition& move, const json& fields, std::string_view asked)
+inline void Issue::run_move(const Transition& move, const json& fields, std::string_view asked,
+	const json& update)
 {
 	using namespace std;
 	json body;
 	body["transition"]["id"] = move.id;
 	if(fields.is_object() && !fields.empty())
 		body["fields"] = fields;	// the screen a move can demand
+	if(update.is_object() && !update.empty())
+		body["update"] = update;	// a comment and the like travel in the update block
 	Jira::Reply r = jira.post("/rest/api/2/issue/" + key + "/transitions", body.dump());
 	if(r.status / 100 != 2)
 		throw runtime_error("status: " + key + " '" + (move.name.empty() ? move.id : move.name) +
@@ -765,38 +746,6 @@ inline void Issue::run_move(const Transition& move, const json& fields, std::str
 	}
 	status = now;
 	status_category = group;	// empty when this instance does not say it
-}
-
-// The move whose destination this instance calls over: "Done", "Closed" and
-// "Resolved" all end it, none of those words asked for.  RESOLUTION is what the ending
-// screen wants: a name as the resolution, an object as the whole screen, nothing by
-// default.  No-op when the ticket is already over; throws naming the moves there are.
-inline void Issue::resolve(const json& resolution)
-{
-	using namespace std;
-	if(jiracpp_utils::category_of(status_category) == "done")
-		return;	// it is over, whatever this project calls it
-
-	json fields = json::object();
-	if(resolution.is_string())
-		fields["resolution"]["name"] = resolution.get<string>();
-	else if(resolution.is_object())
-		fields = resolution;	// the whole screen
-	else if(!resolution.is_null())
-		throw runtime_error("resolve: " + key + ": a resolution is a name or an object");
-
-	jiracpp_utils::move_to_category(*this, "done", fields, "resolve", "no move here ends the ticket");
-}
-
-// The move whose destination this instance calls not started yet, however the project
-// named it.  No fields.  No-op when the ticket is already open; throws when no move
-// here opens it, naming the moves there are.
-inline void Issue::reopen()
-{
-	if(jiracpp_utils::category_of(status_category) == "todo")
-		return;	// it is already open
-	jiracpp_utils::move_to_category(*this, "todo", json::object(), "reopen",
-		"no move here puts the ticket back to work");
 }
 
 inline bool Issue::has_label(std::string_view name) const

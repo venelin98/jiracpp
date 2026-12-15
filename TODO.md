@@ -149,8 +149,8 @@ those with verbs of its own (`has_label`, `set_labels`, `add_label`,
   `comment[].updateAuthor`, `comment[].visibility`.
 - `project`: only the key.  No name, id or avatar.
 - `status`: the name, and the group it belongs to (`status_category`: the Server's
-  `new` / `indeterminate`, the Cloud's `to_do` / `in_progress`, `done` in both,
-  folded by `category_of`) -- which is what "is this finished" asks.  Not read: the
+  `new` / `indeterminate`, the Cloud's `to_do` / `in_progress`, `done` in both) --
+  which is what "is this finished" asks.  Not read: the
   status' own id, the category's name and colour, and the id of a transition's
   destination (`Transition::to_category` has its group, `to` has its name).
 - `description` on a current Cloud is a doc node, not a string: it is left empty
@@ -185,20 +185,25 @@ the assignee and comment author fields are four loose strings today), `Project`,
   (`add` / `remove` for a multi-select, a component, a fix version) are never sent,
   so a list field is a read-modify-write the caller has to do itself -- the label
   verbs do that internally, and pay a read for it.
-- `set_status` matches a status or a move by name and posts its id; `resolve()` and
-  `reopen()` pick by the group instead.  Neither can say in advance what a move
-  demands: an ending screen that wants a resolution answers 400 until the caller
-  names one -- the `editmeta` / `expand=fields` lookup above is what would let it be
-  asked for before being refused.
+- The read-back that verifies a `set_field` holds what was written to a *pattern*,
+  not to a shape: every key the written value names has to be in the answer with
+  that value, and the enrichment the instance adds around it (the `id` and `self` of
+  an option value, the `displayName` of a user) is nobody's business.  The same rule
+  one level down, so a list is judged by whether every entry named is somewhere in
+  the list that came back: a value dropped or rewritten fails the write, an entry the
+  instance added of its own does not.  What it cannot tell is a field that
+  *normalises* what it stores -- a pick-list value answered in another case, a date
+  in another format -- which reads as a failed write until the caller writes what
+  the instance answers.
+- `set_status` matches a status or a move by name and posts its id.  It cannot say
+  in advance what a move demands: an ending screen that wants a resolution answers
+  400 until the caller names one -- the `editmeta` / `expand=fields` lookup above
+  is what would let it be asked for before being refused.
 - `set_status` asks for the destination by its name: what a move is *called* is not
   accepted ("Start Progress" is a button, not a place a ticket sits), and an
   instance that does not say where its moves land can then only be asked by id.
   Several moves reach one status (`Done` by Close, by Resolve) and the first the
   instance offers wins; an id from `transitions()` is the only way to pick the other.
-- `resolve()` and `reopen()` match the group of a move's destination, so a transition
-  list that carries no `to.statusCategory` gives them nothing to match on and they
-  say there is no such move.  The same `expand=fields` answer above is what a real
-  instance would be checked against.
 - `search()` asks for a fixed field list (`SEARCH_FIELDS`); a caller that wants
   more must pass its own string, and there is no way to ask for "all".
 - `sanitize_name()` replaces `/` and keeps spaces, which is a policy, not a rule:
@@ -210,6 +215,11 @@ the assignee and comment author fields are four loose strings today), `Project`,
 
 ## Deliberately not here
 
+- `resolve()` / `reopen()`: "the move that ends it" / "the move back to work" have no
+  portable spelling -- a workflow may offer several moves into its ending, and which
+  one a caller wants is the caller's to say.  `set_status()` names the status and
+  posts it; pycontribs/jira draws the same line (transitions /
+  find_transitionid_by_name / transition_issue, nothing more).
 - `/rest/api/3` ADF document handling in both directions (see `description`).
 - Sessions, cookies, OAuth 2.0 refresh, mTLS: the four auth schemes `login()`
   tries cover token/basic/bearer with a static secret.
