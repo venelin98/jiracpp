@@ -131,24 +131,79 @@ issue.set_field("customfield_20401", json::array({ json{{ "id", "ws-1:4242" }} }
 issue.set_field("customfield_10010", nullptr);    // cleared
 ```
 
-The write is verified by reading the field back — a 204 only means the instance
-understood the request, not that it stored anything.  What you wrote is matched as
-a *pattern*: every key you named has to come back with the value you gave it, and
-whatever the instance adds around it is ignored (the `id` and `self` of an option,
-the `displayName` of a user).  So an option can be written as
-`json{{"value", "Closed by mistake"}}` although the field answers with an id and a
-self beside it; a key you named that came back changed or missing throws, naming
-what the field says now.
+
+### Create an issue
+
+```cpp
+Issue made = jira.create(json{
+    {"project", {{"key", "DEMO"}}}, {"issuetype", {{"name", "Bug"}}},
+    {"summary", "Audio cuts out on resume"}, {"description", "happens after a pause"},
+    {"labels", {"audio", "bench"}}, {"customfield_10037", {{"value", "Sev 2"}}}});
+
+cout << format("{}\n", made.key);       // the answer names id/key/self and nothing else
+```
+
+
+### What a create demands
+
+```cpp
+for(const FieldSpec& f : jira.create_meta("DEMO", "Bug"))   // type by name or by id
+    if(f.required)
+        cout << format("{} ({}) takes {}\n    {}\n", f.name, f.key, f.type, f.allowed.dump());
+```
+
+| | |
+|---|---|
+| `key`, `name`, `type` | what the write calls it, what a person calls it, the class of the value |
+| `required` | the screen will not do without it |
+| `default_value` | what it offers when left alone, `null` when it offers nothing |
+| `allowed` | the values it takes — options, versions, users, projects |
+| `raw` | the entry as it came: `schema.system`, `autoCompleteUrl`, the `operations` allowed |
+| behind it | two paged reads: `.../createmeta/<project>/issuetypes`, then `.../issuetypes/<type id>` |
+| a type that is not there | throws with the list of the ones that are |
+
+### Clone an issue
+
+```cpp
+Issue copy = issue.clone("Audio cuts out on resume - EU build");  // its own summary, a Cloners link back
+Issue elsewhere = issue.clone("the same, in another project",     // CHANGED over the top,
+    json{{"project", {{"key", "OTHER"}}}, {"parent", nullptr}}, false); // and no link
+```
+
+| | |
+|---|---|
+| how | the Clone button is a private endpoint: the source is read with `*all` and the half a clone may have is reposted |
+| `summary` | the first argument — the source's own would be a duplicate, an empty one throws |
+| `CHANGED` | written over the copied fields: another project, a dropped `parent`, a fix version |
+| third argument | `true` puts the **Cloners** link between the two the way the UI does; `false` leaves no trail back |
+| carried | `description`, `environment`, `labels`, `components`, `versions`, `fixVersions`, `duedate`, `priority`, `parent`, `security`, and **every `customfield_*` that has a value** |
+| as it was | each value reposted the way the instance gave it — an option, a version, a user, a doc-node description |
+| not carried | `status`, `resolution`, the times, votes, watches, worklog, comments, attachments, links |
+| `assignee` | a clone starts unassigned |
+| `reporter` | dropped: it is the writer, and instances refuse another one's |
+| `project`, `issuetype` | the source's, unless `CHANGED` writes them over |
+| `parent` | carried: a clone into another project needs a parent of that project, or it is dropped |
+
+### Link two issues, upload a file, delete an issue
+
+```cpp
+issue.link("DEMO-1198011", "Blocks");  // the type name as the instance spells it; this side inward
+
+for(const Attachment& a : issue.upload("/tmp/trace.log"))  // whole file in memory, X-Atlassian-Token: no-check
+    cout << format("{} is now at {}\n", a.name, a.content); // what the instance says it kept
+
+issue.remove();     // plain: no deleteSubtasks, so an instance refuses one that has them
+```
 
 
 ## Errors
 
-`fetch`, `search`, `assign`, `unassign`, `set_field`, `set_status`,
-`comment`, `delete_comment` and the label verbs
-throw `runtime_error` naming what they were doing: `fetch DEMO-42: HTTP 404 Issue does
-not exist or you do not have permission to view it.`  Downloads answer instead of
-throwing; `err_text(Reply)` turns a Jira error body into one line when you use
-`get` / `post` / `put` directly.
+`fetch`, `search`, `create`, `create_meta`, `clone`, `link`, `upload`, `remove`,
+`assign`, `unassign`, `set_field`, `set_status`, `comment`, `delete_comment` and the
+label verbs throw `runtime_error` naming what they were doing: `fetch DEMO-42: HTTP 404
+Issue does not exist or you do not have permission to view it.`  Downloads answer
+instead of throwing; `err_text(Reply)` turns a Jira error body into one line when you
+use `get` / `post` / `put` directly.
 
 ## License
 

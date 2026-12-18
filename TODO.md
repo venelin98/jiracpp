@@ -1,18 +1,15 @@
 # TODO
 
 What `jiracpp.hpp` does not do yet.  The wrapper covers the short path: log in,
-read a ticket, read the discussion of a ticket, download its attachments, write a
-comment, assign it, set a field, move it to another status, run a JQL search.
-Everything below is what a program that keeps growing on top of it runs into next.
+read a ticket, read the discussion of a ticket, download and upload its attachments,
+write a comment, assign it, set a field, move it to another status, run a JQL search,
+make a ticket, clone one, put a link between two, delete one.  Everything below is
+what a program that keeps growing on top of it runs into next.
 
 Ordered roughly by how soon a caller hits the gap, not by how hard it is.
 
 ## HTTP verbs
 
-- `del()` -- there is no DELETE at all.  So nothing can be undone: an issue link
-  cannot be removed, a watcher un-watched, a vote retracted, a comment taken back,
-  an attachment deleted.  `get` / `post` / `put` can be called directly today, but
-  they return a `Reply` and leave the throwing and the error text to the caller.
 - `patch()` -- the newer endpoints (some of `/rest/api/3`, most of `/rest/agile`)
   want it.
 - `expand=` -- nothing sends it.  No `renderedFields`, no `presentation`, no
@@ -45,29 +42,26 @@ Comments
 
 Attachments
 
-- upload: `POST /issue/<key>/attachment` with `X-Atlassian-Token: no-check`.
-  Reading an issue's files works, putting one back does not.
-- metadata of one attachment by id, its thumbnail, and delete.
+- delete one (`DELETE /issue/<key>/attachment/<id>`) and its metadata / thumbnail.
+- upload holds the whole file in memory; a big one wants httplib's file-backed
+  multipart provider, which the wrapper does not use.
 
 Links, subtasks, epics
 
-- create and delete an issue link (`POST /rest/api/2/issueLink`,
-  `DELETE /issueLink/<id>`) -- `Issue::links` can be read but never written, and
-  the link's own id is dropped on the way in.
+- delete an issue link (`DELETE /issueLink/<id>`) -- `link()` can put one, and
+  `links` can read them, but the link's own id is dropped on the way in so there is
+  nothing to delete by.
 - remote links (`/issue/<key>/remotelink`): the way a build or a review points at
   a ticket without being a Jira issue.
-- subtasks: creating one, and reading `parent` -- a subtask's parent is not a
-  `Link`, and today it is not read at all.
+- subtasks: creating one (`clone` carries `parent`, and `create` takes it), and
+  listing them -- `subtasks` is not read, so a parent's children have to be searched
+  for.
 - the epic of a story: `Epic Link` is a custom field whose id differs per instance
   (`customfield_10020` on a Server, a named field on a current Cloud), so it needs
   the metadata lookup below before it can be wrapped honestly.
 
 A ticket that is not there yet
 
-- `POST /rest/api/2/issue`: nothing here can make a ticket.  Every verb starts from
-  one that already exists, and making one needs `createmeta` for the required
-  fields -- so the two belong together.
-- `DELETE /rest/api/2/issue/<key>`: the same at the other end (needs `del()`).
 - a ticket in the wrong project, or a Bug that should have been a Task: `PUT
   /issue/<key>/move` on a Server, a write of `issuetype` and `project` on a Cloud,
   which drags the fields the new type does not have behind it.
@@ -76,11 +70,11 @@ A ticket that is not there yet
 
 Workflow
 
-- `/issue/createmeta` and `/issue/<key>/editmeta`: which fields a project's issue
-  type has, which are required to create one, and -- the part that keeps
-  `set_field` and `set_status` honest -- the internal id of a field a user calls
-  by name, and the fields a given transition demands.  Which fields a move wants
-  is learned today by being refused.  Two ends of that are cheap: a Server answers
+- `/issue/<key>/editmeta`: which fields a *write* to this ticket takes, and the
+  part that keeps `set_field` honest -- the internal id of a field a user calls by
+  name (`createmeta` answers that for a new ticket; a field that exists only on
+  existing ones needs the edit side).  Which fields a move wants is learned today by
+  being refused.  Two ends of that are cheap: a Server answers
   `GET .../transitions?expand=fields` with the fields a move demands, and the POST
   takes the incremental `update` arrays next to `fields`, which `set_status` does
   not send.
@@ -142,11 +136,14 @@ description, attachment, issuelinks, comment, labels` -- `labels` being the one 
 those with verbs of its own (`has_label`, `set_labels`, `add_label`,
 `remove_label`).  Not read, though the answer carries most of them:
 
-- `reporter`, `creator`, `priority`, `resolution`, `resolutiondate`,
-  `components`, `versions`, `fixVersions`, `duedate`, `environment`, `security`.
-- `watchers`, `votes`, `timeoriginalestimate`, `timeestimate`, `timespent`,
-  `aggregatetime*`, `worklog`, `progress`, `subtasks`, `parent`, `issuelinks[].id`,
-  `comment[].updateAuthor`, `comment[].visibility`.
+- `reporter`, `creator`, `resolution`, `resolutiondate`, `watchers`, `votes`,
+  `timeoriginalestimate`, `timeestimate`, `timespent`, `aggregatetime*`, `worklog`,
+  `progress`, `subtasks`, `issuelinks[].id`, `comment[].updateAuthor`,
+  `comment[].visibility`.
+- `priority`, `components`, `versions`, `fixVersions`, `duedate`, `environment`,
+  `security`, `parent`: no member and no verb of their own, but `clone` carries them
+  and `jira.fetch(key, "*all")` has them in `raw` -- a member for each is what is
+  missing, not a request.
 - `project`: only the key.  No name, id or avatar.
 - `status`: the name, and the group it belongs to (`status_category`: the Server's
   `new` / `indeterminate`, the Cloud's `to_do` / `in_progress`, `done` in both) --
@@ -162,7 +159,8 @@ those with verbs of its own (`has_label`, `set_labels`, `add_label`,
 the assignee and comment author fields are four loose strings today), `Project`,
 `Status`, `IssueType`, `Priority`, `Component`, `Version`,
 `Worklog`, `Watcher`, `Vote`, `RemoteLink`, `Property`, `ChangelogEntry`, `Sprint`,
-`Board`.
+`Board`.  `FieldSpec` (the create screen) is modelled; the fields it describes are
+still raw json in `raw`.
 
 ## Rough edges in what is there
 
@@ -204,6 +202,43 @@ the assignee and comment author fields are four loose strings today), `Project`,
   instance that does not say where its moves land can then only be asked by id.
   Several moves reach one status (`Done` by Close, by Resolve) and the first the
   instance offers wins; an id from `transitions()` is the only way to pick the other.
+- `create()` fills the `Issue` from what we sent, not from the instance: the answer
+  is `id`, `key`, `self` only, so `status` says `?` and `created`/`updated` are empty
+  until a `fetch()`.  `raw` holds the fields we wrote, which is why a `clone()` of a
+  freshly created ticket copies what we asked for rather than what was stored.
+- `clone()` copies every `customfield_*` that has a value, and knows nothing about
+  whether the destination wants it: a field whose options belong to another project's
+  context comes back as a 400, and the hint that goes with it names only the fields
+  the screen *demands*, not the ones it refused.  It pays a `*all` read of the source
+  (691 fields on the instance this was written against) and one POST; attachments,
+  comments and links are left behind on purpose -- a caller who wants them drives
+  `download_attachment()` and `upload()` themselves.
+- `clone()` cannot leave a carried field out: `CHANGED` overwrites a key, it does not
+  delete one, so a field the destination refuses stays in the payload.  A Server says
+  so field by field -- cloning a ticket of a public Server produced 22 refusals, every
+  one of them `Field 'x' cannot be set. It is not on the appropriate screen` -- and
+  posting those keys as `null` is refused the same way.  What is wanted is a way to say
+  "and drop these".
+- `assign()` writes `{"accountId": ...}`, which a Jira Server refuses outright:
+  `Unrecognized field "accountId" (com.atlassian.jira.rest.v2.issue.UserBean)` -- it
+  wants `{"name": ...}`.  Nothing here knows which end it is on, so assignment works on
+  a Cloud and fails on a Server until `serverInfo` says which.  The same split answers a
+  fetch of a ticket that is not there: a Cloud says 404, a Server says 401 `Login
+  Required` to an anonymous reader.
+- A Server answers a refused `createmeta` in **XML** (`<status-code>400</status-code>`),
+  so `err_text()` quotes markup: a caller reading why the screen is closed reads XML
+  either way, and `serverInfo` is what would have said not to ask.
+- The tests cover what they cover: `tests/tests_mock.cpp` is the half that can check the bytes
+  of a POST, and `tests/tests_live.cpp` runs against one public Server anonymously, so no
+  *successful* write has ever been checked against a real instance from here -- the round
+  trip needs its own credentials (not the ones you work with) and a project the caller is willing to have tickets written to.
+  Nothing runs them automatically.
+- `upload()` holds the whole file in memory on the way out.
+- `remove()` is plain: an instance refuses a ticket that has subtasks, and the
+  `deleteSubtasks=true` that would take them with it is not sent.
+- `create_meta()` reads the paged pair (`.../createmeta/<project>/issuetypes`).  A DC
+  older than 8.4 answers only the single `createmeta` call, which Cloud has dropped;
+  the pair is what both ends answer today, and the old shape is not spoken here.
 - `search()` asks for a fixed field list (`SEARCH_FIELDS`); a caller that wants
   more must pass its own string, and there is no way to ask for "all".
 - `sanitize_name()` replaces `/` and keeps spaces, which is a policy, not a rule:
@@ -221,6 +256,10 @@ the assignee and comment author fields are four loose strings today), `Project`,
   posts it; pycontribs/jira draws the same line (transitions /
   find_transitionid_by_name / transition_issue, nothing more).
 - `/rest/api/3` ADF document handling in both directions (see `description`).
+  `api/2` is used everywhere it answers: comments and descriptions are plain strings
+  there, and `api/3` would mean a document tree in both directions for nothing.
+- Cloning attachments, comments and links: a download and an upload per file, and a
+  comment each, for a copy whose history belongs to nobody.
 - Sessions, cookies, OAuth 2.0 refresh, mTLS: the four auth schemes `login()`
   tries cover token/basic/bearer with a static secret.
 - Anything async: the wrapper is a blocking header, and that is the deal.
